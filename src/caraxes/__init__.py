@@ -1,0 +1,1 @@
+"""Caraxes desktop assistant package."""
