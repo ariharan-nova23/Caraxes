@@ -9,3 +9,8 @@ runtime release.
   tracking.
 - Added initial project setup and testing documentation.
 - Added Python package and test-directory scaffolding.
+- Implemented the async Ollama and OpenAI providers, privacy-first automatic
+  routing with safe fallback, validated configuration, and bounded in-memory
+  conversation management.
+- Added provider, routing, privacy, configuration, and conversation unit tests
+  using mocked external services.

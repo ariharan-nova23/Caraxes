@@ -1,0 +1,214 @@
+"""Deterministic, privacy-first routing and provider fallback."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from caraxes.ai.exceptions import AIProviderError, ProviderUnavailableError
+from caraxes.ai.messages import AIResponse, ChatMessage
+from caraxes.ai.providers import AIProvider
+from caraxes.config import RoutingPreference, Settings
+
+logger = logging.getLogger(__name__)
+
+_PRIVACY_TERMS = re.compile(
+    r"\b(?:password|passphrase|secret|api[ -]?key|access token|private key|"
+    r"social security|ssn|credit card|bank account|medical record|"
+    r"health condition|home address|my address|my location|precise location|"
+    r"date of birth|financial records|tax id|"
+    r"personal information|confidential|private(?: data| information| content)?)\b",
+    re.IGNORECASE,
+)
+_EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
+_SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PHONE = re.compile(
+    r"(?<!\w)(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-])\d{3}[\s.-]\d{4}(?!\w)"
+)
+_COMPLEXITY_TERMS = re.compile(
+    r"\b(?:analy[sz]e|compare|debug(?:ging)?|refactor|optimi[sz]e|"
+    r"architecture|trade[- ]offs?|root cause|multi[- ]step|"
+    r"prove|derive|advanced|complex|reason through|design a system)\b",
+    re.IGNORECASE,
+)
+_CODE_BLOCK = re.compile(
+    r"```|^\s*(?:Traceback \(most recent call last\)|(?:def|class|function)\s+\w+)",
+    re.MULTILINE,
+)
+_PROGRAMMING_TASK = re.compile(
+    r"\b(?:write|implement|build|debug|fix|refactor|review|optimi[sz]e|test)\b"
+    r"[\s\S]{0,100}\b(?:python|javascript|typescript|java|c\+\+|c#|rust|"
+    r"go|sql|code|function|program|script|query|bug|error)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutingDecision:
+    provider: str
+    reason: str
+    reason_code: str
+    is_sensitive: bool
+
+
+class AIRouter:
+    """Route requests locally or to cloud with explicit privacy safeguards."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        local_provider: AIProvider,
+        cloud_provider: AIProvider,
+    ) -> None:
+        self.settings = settings
+        self._providers = {
+            "ollama": local_provider,
+            "openai": cloud_provider,
+        }
+
+    async def respond(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        preference: RoutingPreference | None = None,
+        allow_sensitive_cloud: bool = False,
+    ) -> AIResponse:
+        if not messages or messages[-1].role != "user":
+            raise ValueError("The last message must be a user message.")
+
+        sensitive = self._contains_sensitive_content(messages)
+        selected_preference = preference or self.settings.routing_preference
+        decision = self.decide(
+            messages[-1].content, sensitive, selected_preference, allow_sensitive_cloud
+        )
+        provider_order = [decision.provider]
+        fallback_allowed = not sensitive or allow_sensitive_cloud
+        if fallback_allowed:
+            alternate = "openai" if decision.provider == "ollama" else "ollama"
+            provider_order.append(alternate)
+
+        last_error: AIProviderError | None = None
+        last_provider: AIProvider | None = None
+        for index, provider_name in enumerate(provider_order):
+            provider = self._providers[provider_name]
+            last_provider = provider
+            try:
+                if not await provider.is_available():
+                    last_error = ProviderUnavailableError(
+                        f"{provider_name} provider is unavailable."
+                    )
+                    continue
+                reply = await provider.generate(messages)
+            except AIProviderError as exc:
+                last_error = exc
+                continue
+
+            is_fallback = index > 0
+            reason = (
+                "The preferred provider was unavailable; the alternate provider responded."
+                if is_fallback
+                else decision.reason
+            )
+            logger.info(
+                "AI route selected provider=%s model=%s reason=%s fallback=%s",
+                provider_name,
+                reply.model,
+                "provider_fallback" if is_fallback else decision.reason_code,
+                is_fallback,
+            )
+            return AIResponse(
+                text=reply.text,
+                provider=provider_name,
+                model=reply.model,
+                routing_reason=reason,
+                success=True,
+            )
+
+        if sensitive and not allow_sensitive_cloud:
+            error = (
+                "On-device AI is unavailable. This request was not sent to a cloud provider; "
+                "start Ollama and try again."
+            )
+        elif last_error is not None:
+            error = last_error.user_message
+        else:
+            error = "No AI provider is available. Check Ollama or configure cloud access."
+
+        logger.info(
+            "AI request unavailable route=%s providers=%s",
+            decision.reason_code,
+            ",".join(provider_order),
+        )
+        return AIResponse(
+            text="",
+            provider=last_provider.name if last_provider else None,
+            model=last_provider.model if last_provider else None,
+            routing_reason=decision.reason,
+            success=False,
+            error=error,
+        )
+
+    @staticmethod
+    def decide(
+        message: str,
+        is_sensitive: bool,
+        preference: RoutingPreference,
+        allow_sensitive_cloud: bool,
+    ) -> RoutingDecision:
+        if is_sensitive and not allow_sensitive_cloud:
+            return RoutingDecision(
+                provider="ollama",
+                reason="Selected on-device processing based on privacy safeguards.",
+                reason_code="privacy_local",
+                is_sensitive=True,
+            )
+        if preference is RoutingPreference.LOCAL:
+            return RoutingDecision(
+                provider="ollama",
+                reason="Selected on-device processing based on the configured preference.",
+                reason_code="preference_local",
+                is_sensitive=is_sensitive,
+            )
+        if preference is RoutingPreference.CLOUD:
+            return RoutingDecision(
+                provider="openai",
+                reason="Selected cloud processing based on the configured preference.",
+                reason_code="preference_cloud",
+                is_sensitive=is_sensitive,
+            )
+        if _requires_cloud(message):
+            return RoutingDecision(
+                provider="openai",
+                reason="Selected cloud processing for a demanding request.",
+                reason_code="automatic_complex",
+                is_sensitive=is_sensitive,
+            )
+        return RoutingDecision(
+            provider="ollama",
+            reason="Selected on-device processing for this request.",
+            reason_code="automatic_local",
+            is_sensitive=is_sensitive,
+        )
+
+    @staticmethod
+    def _contains_sensitive_content(messages: Sequence[ChatMessage]) -> bool:
+        content = "\n".join(
+            message.content for message in messages if message.role != "system"
+        )
+        return bool(
+            _PRIVACY_TERMS.search(content)
+            or _EMAIL.search(content)
+            or _SSN.search(content)
+            or _PHONE.search(content)
+        )
+
+
+def _requires_cloud(message: str) -> bool:
+    return bool(
+        _COMPLEXITY_TERMS.search(message)
+        or _CODE_BLOCK.search(message)
+        or _PROGRAMMING_TASK.search(message)
+        or len(message) > 1200
+    )

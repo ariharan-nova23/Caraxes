@@ -12,7 +12,8 @@ The proposed stack is retained: Python for the application and services;
 PySide6 and Qt WebEngine for the Windows desktop shell; HTML, CSS, and
 JavaScript for the interface; OpenAI for cloud AI; Ollama for local AI;
 Faster-Whisper for speech recognition; Edge TTS for speech generation; and
-SQLite for persistent memory. No stack change is being made in Checkpoint 1.
+SQLite for persistent memory. Checkpoint 2 retains the proposed stack for the
+AI core; later feature checkpoints will add their dependencies only as needed.
 
 Python 3.12 is the initial compatibility baseline. Python 3.13 support will
 be verified against the selected Qt, speech, and native Windows dependencies
@@ -26,8 +27,8 @@ before it is declared supported.
 | `ui/` | Hold HTML, CSS, and JavaScript for presentation and user interaction. Send user-intent messages through the bridge; never call providers, access local files, or run commands directly. |
 | `app/` | Compose services, own startup/shutdown, and coordinate application-level lifecycle and cancellation. |
 | `backend/` | Implement use cases such as conversation requests and notifications. Validate bridge input and coordinate services without depending on UI implementation details. |
-| `ai/` | Define provider contracts, provider selection, and adapters for Ollama and OpenAI. Normalize responses and provider errors; do not expose credentials to the UI. |
-| `config/` | Load and validate settings, apply safe defaults, and provide redacted configuration to services. |
+| `ai/` | Define provider contracts, provider selection, Ollama/OpenAI adapters, deterministic routing, normalized responses/errors, and bounded in-memory conversation management. Do not expose credentials to the UI. |
+| `config/` | Load and validate environment and `.env` settings, apply safe defaults, and provide redacted configuration to services. |
 | `speech/` | Later host speech capture/transcription and speech synthesis behind cancellable service interfaces. Speech work must not block the UI thread. |
 | `automation/` | Later implement narrowly scoped, allow-listed actions, permission/confirmation gates, audit events, and a reliable stop/cancel path. It must not execute arbitrary AI-generated shell commands. |
 | `system/` | Later provide explicit Windows integrations such as application launch and system status, with permission checks and clear error reporting. |
@@ -35,8 +36,9 @@ before it is declared supported.
 | `memory/` | Later implement opt-in SQLite repositories, retention/deletion controls, and migrations. |
 | `tests/` | Hold unit, integration, and UI tests, grouped by the boundaries and behaviors they verify. |
 
-These are planned boundaries, not claims that the corresponding services
-already exist. Checkpoint 1 creates only package and directory scaffolding.
+The AI and configuration boundaries are implemented in Checkpoint 2.
+`desktop/`, `ui/`, `speech/`, `automation/`, `system/`, `web/`, and `memory/`
+remain scaffolding for later authorized checkpoints.
 
 ## Folder structure
 
@@ -53,6 +55,13 @@ caraxes/
 |   `-- caraxes/
 |       |-- __init__.py
 |       |-- ai/
+|       |   |-- conversation.py
+|       |   |-- exceptions.py
+|       |   |-- messages.py
+|       |   |-- ollama_provider.py
+|       |   |-- openai_provider.py
+|       |   |-- providers.py
+|       |   `-- routing.py
 |       |-- app/
 |       |-- automation/
 |       |-- backend/
@@ -66,29 +75,34 @@ caraxes/
 `-- tests/
     |-- integration/
     `-- unit/
+        |-- test_ai_routing.py
+        |-- test_conversation.py
+        |-- test_ollama_provider.py
+        |-- test_openai_provider.py
+        `-- test_settings.py
 ```
 
-The empty module and test directories are placeholders. Source files and
-dependencies will be added only when their checkpoint is authorized.
+The later-feature module directories and integration-test directory are
+placeholders. No desktop, speech, automation, web, or memory behavior is
+implemented in Checkpoint 2.
 
 ## Communication flow
 
-1. The user interacts with the HTML/JavaScript UI hosted by the PySide6
-   desktop shell.
-2. The UI sends a structured request over the narrow Qt WebChannel bridge.
-   The bridge validates the request shape and forwards it to a backend use
-   case; it is not a general-purpose Python or operating-system API.
-3. The backend coordinates the appropriate service asynchronously and
-   supports cancellation for work that may take time.
-4. For a conversation, the AI orchestration layer selects an explicitly
-   configured provider and invokes its adapter. Local requests go to the
-   configured Ollama endpoint; cloud requests use the OpenAI adapter and
-   obtain credentials only from trusted configuration.
-5. Normalized results or explicit errors return through the backend and
-   bridge to the UI. The UI never receives provider credentials.
-6. Speech, memory, web search, and Windows actions will follow the same
-   service-boundary pattern when their checkpoints are approved. Sensitive
-   actions require explicit user confirmation before execution.
+1. A future UI sends a structured user request through the narrow application
+   bridge; the UI will not call providers directly.
+2. The conversation manager supplies the Caraxes system instruction and
+   bounded, in-memory conversation history to the router.
+3. The router applies deterministic privacy and complexity heuristics plus the
+   configured routing preference. It checks the selected provider and invokes
+   its adapter asynchronously.
+4. Local requests use Ollama's HTTP API at a validated loopback endpoint.
+   Cloud requests use the official OpenAI SDK and an API key obtained from
+   environment configuration.
+5. Provider replies and sanitized failures use a shared response type.
+   Eligible requests may fall back to the other provider; sensitive requests
+   are never silently sent to cloud.
+6. Speech, memory, web search, and Windows actions remain future integrations
+   behind their own service boundaries.
 
 The WebEngine surface should load only the packaged local UI, use a restrictive
 Content Security Policy, and expose only the bridge methods the UI needs.
@@ -96,33 +110,39 @@ Provider and automation work must not run on the UI thread.
 
 ## Configuration and secrets
 
-Configuration is loaded once at startup, validated, and passed explicitly to
-services. Keep non-secret settings (selected provider, model names, local
-endpoint, log level, and data directory) separate from secrets (API keys).
-Reject invalid settings with an actionable error; do not silently substitute
-an unintended provider or endpoint.
+Configuration is loaded through `Settings.from_env()`, validated, and passed
+explicitly to services. Keep non-secret settings (routing preference, model
+names, local endpoint, log level, and data directory) separate from secrets
+(API keys). Reject invalid settings with an actionable error; do not silently
+substitute an unintended provider or endpoint.
 
-Planned environment variables (names are reserved; unused values have no
-effect until their owning checkpoint implements them):
+Environment variables:
 
 | Variable | Purpose | Secret? |
 | --- | --- | --- |
 | `CARAXES_ENV` | Runtime environment, such as `development` or `production` | No |
 | `CARAXES_LOG_LEVEL` | Application log verbosity | No |
 | `CARAXES_DATA_DIR` | Optional override for the per-user data directory | No |
-| `CARAXES_AI_PROVIDER` | Explicit provider selection, such as `ollama` or `openai` | No |
+| `CARAXES_ROUTING_PREFERENCE` | `automatic`, `local`, or `cloud` preference | No |
 | `OPENAI_API_KEY` | OpenAI authentication | **Yes** |
 | `OPENAI_MODEL` | Selected OpenAI model | No |
 | `OLLAMA_BASE_URL` | Local Ollama endpoint | No |
 | `OLLAMA_MODEL` | Selected Ollama model | No |
+| `CARAXES_PROVIDER_TIMEOUT_SECONDS` | Provider request timeout | No |
+| `CARAXES_MAX_HISTORY_MESSAGES` | In-memory history limit | No |
+| `CARAXES_MAX_CONTEXT_CHARS` | Provider context size limit | No |
 
-`.env.example` contains placeholders only. A developer may use an untracked
-`.env` for local work; it must never be committed. Do not print secret values
-in logs, exceptions, diagnostics, or UI messages. Production secrets should
-be obtained through an OS-protected credential store or another explicitly
-approved secure mechanism rather than persisted in plaintext configuration.
-Per-user data should live under the Windows user profile by default, not in
-the repository.
+`Settings.from_env()` reads `.env` when present and overlays process
+environment values. `.env.example` contains no credentials. A developer may
+use an untracked `.env` for local work; it must never be committed. The
+settings representation and routing logs do not include secret values or
+prompt contents. Routing logs contain only provider/model, a coarse route
+reason code, and fallback status. Production secrets should be obtained
+through an OS-protected credential store or another explicitly approved
+secure mechanism rather than persisted in plaintext configuration.
+
+The Ollama endpoint is restricted to `localhost` or a loopback IP so that
+content routed as local cannot be sent to a remote host by configuration.
 
 ## Security and reliability boundaries
 
@@ -142,9 +162,11 @@ the repository.
 - **Unit tests:** test pure validation, configuration, orchestration, and
   policy logic in isolation. Mock provider and Windows boundaries; never
   require a live API key or network.
-- **Provider contract tests:** check normalized success, timeout, malformed
-  response, and error behavior against mocked HTTP boundaries. Use a local
-  Ollama instance only in opt-in integration checks.
+- **Provider contract tests:** exercise Ollama's HTTP API with
+  `httpx.MockTransport` and OpenAI with mocked official SDK calls. Cover
+  message history, configured model selection, availability, malformed
+  responses, timeouts, and authentication errors without network access or
+  credentials.
 - **Persistence tests:** use temporary SQLite databases and verify migrations,
   consent behavior, and retention/deletion once memory is implemented.
 - **Desktop/UI tests:** exercise bridge validation and UI behavior using Qt's
@@ -158,5 +180,7 @@ the repository.
   linting, type checks, and focused tests for each change; add broader
   integration and packaging checks in later checkpoints.
 
-No behavior tests are present yet because Checkpoint 1 adds no runtime
-behavior.
+The Checkpoint 2 unit tests cover provider adapters, availability, automatic
+local/cloud routing, privacy safeguards, fallback, settings validation, and
+conversation history/context bounds. They run without a live Ollama server
+or an OpenAI API key.

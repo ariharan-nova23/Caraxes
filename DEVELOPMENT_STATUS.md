@@ -8,7 +8,7 @@ requires explicit user approval; later checkpoints remain gated in sequence.
 | # | Checkpoint | Status | Scope |
 | --- | --- | --- | --- |
 | 1 | Project architecture and foundation | **Complete** | Architecture, module responsibilities, folder scaffold, configuration and testing strategy, initial documentation |
-| 2 | Core AI engine and hybrid provider integration | Not started | AI contracts, orchestration, local Ollama and cloud OpenAI integration |
+| 2 | Core AI engine and hybrid provider integration | **Complete** | AI contracts, orchestration, local Ollama and cloud OpenAI integration |
 | 3 | Desktop user interface | Not started | PySide6/Qt WebEngine shell and frontend |
 | 4 | Voice intelligence | Not started | Speech recognition and synthesis |
 | 5 | Wake-word detection | Not started | Wake-word support and listening controls |
@@ -32,9 +32,29 @@ requires explicit user approval; later checkpoints remain gated in sequence.
   checkpoint entries, expected scaffold paths, and documentation whitespace.
 - Ran `git diff --check` successfully.
 
-No AI engine, desktop UI, speech service, automation, Windows control,
-internet search, or memory implementation has been started.
+## Checkpoint 2 completion
+
+- Added validated environment and `.env` configuration, including a
+  loopback-only Ollama endpoint and secret-redacted settings representation.
+- Added provider-neutral messages, response types, provider protocol, and
+  sanitized provider exceptions.
+- Implemented async Ollama HTTP and official OpenAI SDK adapters, with
+  configured-model availability checks, timeouts, authentication/rate-limit
+  handling, and normalized responses.
+- Implemented deterministic privacy-first routing, automatic local/cloud
+  selection, explicit sensitive-cloud permission, and safe provider fallback.
+- Implemented an in-memory conversation manager with Caraxes system
+  instructions, message-role validation, history/context bounds, and reset.
+- Added mocked unit tests for providers, availability, routing, privacy,
+  fallback, configuration, and conversation behavior.
+- Updated setup, Ollama installation, model, API cost, and library usage
+  documentation.
+- Verified all 34 unit tests pass, Python compilation succeeds, and
+  `git diff --check` passes.
+
+No desktop UI, speech service, wake-word detection, Windows control,
+internet search, automation, or persistent memory has been implemented.
 
 ## Next authorization gate
 
-Wait for explicit user approval before beginning Checkpoint 2.
+Wait for explicit user approval before beginning Checkpoint 3.
