@@ -42,6 +42,10 @@ class OpenAIProvider:
                 max_retries=0,
             )
 
+    @property
+    def is_configured(self) -> bool:
+        return self._client is not None
+
     async def is_available(self) -> bool:
         if self._client is None:
             return False

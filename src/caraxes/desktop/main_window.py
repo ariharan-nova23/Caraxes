@@ -1,0 +1,634 @@
+"""Caraxes main window and presentation-only dashboard pages."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from caraxes.ai.conversation import ConversationManager
+from caraxes.ai.messages import AIResponse
+from caraxes.ai.providers import AIProvider
+from caraxes.config import Settings
+from caraxes.desktop.ai_core import AICoreWidget
+from caraxes.desktop.theme import DARK_THEME
+from caraxes.desktop.worker import AIWorker
+
+
+class MainWindow(QMainWindow):
+    """Native Qt Widgets shell for the Caraxes AI engine."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        conversation: ConversationManager,
+        local_provider: AIProvider,
+        cloud_provider: AIProvider,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self._worker = AIWorker(
+            conversation,
+            local_provider,
+            cloud_provider,
+            self,
+        )
+        self._thinking_message: QFrame | None = None
+        self._status_labels: dict[str, QLabel] = {}
+        self._state_reset_timer = QTimer(self)
+        self._state_reset_timer.setSingleShot(True)
+        self._state_reset_timer.timeout.connect(
+            lambda: self._set_assistant_state("IDLE")
+        )
+        self._set_up_window()
+        self._build_shell()
+        self._worker.response_received.connect(self._on_response)
+        self._worker.status_received.connect(self._on_provider_status)
+        self._worker.busy_changed.connect(self._on_busy_changed)
+        self._worker.request_failed.connect(self._on_request_failed)
+        self._worker.ready.connect(self._worker_ready)
+        self._worker.start()
+
+    @property
+    def worker(self) -> AIWorker:
+        """The background worker, exposed for lifecycle integration and tests."""
+        return self._worker
+
+    def _set_up_window(self) -> None:
+        self.setWindowTitle("Caraxes — Personal AI")
+        self.setObjectName("caraxesMainWindow")
+        self.setMinimumSize(980, 680)
+        self.resize(1280, 820)
+        self.setStyleSheet(DARK_THEME)
+
+    def _build_shell(self) -> None:
+        shell = QWidget(self)
+        shell_layout = QHBoxLayout(shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+        self.setCentralWidget(shell)
+
+        sidebar = self._build_sidebar()
+        shell_layout.addWidget(sidebar)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(24, 0, 26, 22)
+        content_layout.setSpacing(0)
+        content_layout.addWidget(self._build_top_bar())
+
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("mainPages")
+        self.home_page = self._build_home_page()
+        self.chat_page = self._build_chat_page()
+        self.memory_page = self._build_placeholder_page(
+            "MEMORY",
+            "A memory that belongs to you.",
+            "Opt-in persistent memory is planned for Checkpoint 8. Nothing from this session is saved.",
+        )
+        self.automation_page = self._build_placeholder_page(
+            "AUTOMATION",
+            "Intentional, user-approved actions.",
+            "Automation is not available yet. Caraxes will not run commands or operate your computer in this checkpoint.",
+        )
+        self.settings_page = self._build_settings_page()
+        for page in (
+            self.home_page,
+            self.chat_page,
+            self.memory_page,
+            self.automation_page,
+            self.settings_page,
+        ):
+            self.pages.addWidget(page)
+        content_layout.addWidget(self.pages, 1)
+        shell_layout.addWidget(content, 1)
+        self._show_page("home")
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(218)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(19, 25, 16, 20)
+        layout.setSpacing(7)
+
+        brand = QLabel("CARAXES")
+        brand.setObjectName("brandMark")
+        caption = QLabel("PERSONAL INTELLIGENCE")
+        caption.setObjectName("brandCaption")
+        caption.setStyleSheet("font-size: 8px; letter-spacing: 1.1px;")
+        layout.addWidget(brand)
+        layout.addWidget(caption)
+        layout.addSpacing(32)
+
+        self.nav_buttons: dict[str, QPushButton] = {}
+        nav_items = (
+            ("home", "⌂", "Home"),
+            ("chat", "◈", "Chat"),
+            ("memory", "◎", "Memory"),
+            ("automation", "⌘", "Automation"),
+            ("settings", "⚙", "Settings"),
+        )
+        for page_id, icon, title in nav_items:
+            button = QPushButton(f"{icon}   {title}")
+            button.setObjectName("navButton")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(
+                lambda checked=False, selected=page_id: self._show_page(selected)
+            )
+            self.nav_buttons[page_id] = button
+            layout.addWidget(button)
+
+        layout.addStretch(1)
+        local_label = QLabel("LOCAL-FIRST ROUTING")
+        local_label.setObjectName("brandCaption")
+        local_label.setStyleSheet("font-size: 8px; letter-spacing: 1px;")
+        layout.addWidget(local_label)
+        footer = QLabel("YOUR DATA. YOUR CHOICE.")
+        footer.setObjectName("mutedText")
+        footer.setStyleSheet("font-size: 8px; letter-spacing: 0.8px;")
+        layout.addWidget(footer)
+        return sidebar
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(72)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(2, 0, 0, 0)
+        title = QLabel("Home")
+        title.setObjectName("pageTitle")
+        self.page_title = title
+        layout.addWidget(title)
+        layout.addStretch(1)
+        self.connection_status = QLabel("◌  CONNECTING")
+        self.connection_status.setObjectName("connectionPill")
+        self.connection_status.setAccessibleName("AI provider connection status")
+        layout.addWidget(self.connection_status)
+        return bar
+
+    def _build_home_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 25, 0, 0)
+        layout.setSpacing(20)
+
+        eyebrow = QLabel("CARAXES  /  PERSONAL AI")
+        eyebrow.setObjectName("eyebrow")
+        layout.addWidget(eyebrow)
+
+        hero = QFrame()
+        hero.setObjectName("heroCard")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(30, 18, 30, 20)
+        hero_layout.setSpacing(24)
+        self.ai_core = AICoreWidget()
+        hero_layout.addWidget(self.ai_core, 0, Qt.AlignmentFlag.AlignCenter)
+
+        intro = QVBoxLayout()
+        intro.setSpacing(12)
+        status = QLabel("●  <span style='color:#63dba6'>READY WHEN YOU ARE</span>")
+        status.setTextFormat(Qt.TextFormat.RichText)
+        status.setObjectName("eyebrow")
+        intro.addWidget(status)
+        title = QLabel("Intelligence,\nin balance.")
+        title.setObjectName("heroTitle")
+        intro.addWidget(title)
+        subtitle = QLabel(
+            "A thoughtful assistant with local and cloud intelligence, "
+            "routed with privacy in mind."
+        )
+        subtitle.setObjectName("bodyText")
+        subtitle.setWordWrap(True)
+        intro.addWidget(subtitle)
+        self.assistant_status = QLabel("IDLE  ·  READY TO ASSIST")
+        self.assistant_status.setObjectName("brandCaption")
+        intro.addWidget(self.assistant_status)
+        self.start_chat_button = QPushButton("Start a conversation   →")
+        self.start_chat_button.setObjectName("primaryButton")
+        self.start_chat_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start_chat_button.clicked.connect(lambda: self._show_page("chat"))
+        intro.addWidget(self.start_chat_button, 0, Qt.AlignmentFlag.AlignLeft)
+        intro.addStretch(1)
+        hero_layout.addLayout(intro, 1)
+        layout.addWidget(hero, 1)
+
+        section_header = QHBoxLayout()
+        section_title = QLabel("SYSTEM OVERVIEW")
+        section_title.setObjectName("eyebrow")
+        section_header.addWidget(section_title)
+        section_header.addStretch(1)
+        self.refresh_button = QPushButton("↻  Refresh status")
+        self.refresh_button.setObjectName("utilityButton")
+        self.refresh_button.clicked.connect(self._worker.refresh_status)
+        section_header.addWidget(self.refresh_button)
+        layout.addLayout(section_header)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(13)
+        self._add_status_card(cards, "ollama", "LOCAL ENGINE", "Checking…", "Ollama")
+        self._add_status_card(cards, "openai", "CLOUD ENGINE", "Checking…", "OpenAI")
+        self._add_status_card(
+            cards,
+            "routing",
+            "ROUTING MODE",
+            self.settings.routing_preference.value.upper(),
+            "Privacy-aware selection",
+        )
+        self._add_status_card(
+            cards, "active", "ACTIVE PROVIDER", "READY", "Selected per request"
+        )
+        layout.addLayout(cards)
+        return page
+
+    def _add_status_card(
+        self,
+        layout: QHBoxLayout,
+        key: str,
+        heading: str,
+        value: str,
+        detail: str,
+    ) -> None:
+        card = QFrame()
+        card.setObjectName("statusCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(17, 15, 14, 14)
+        card_layout.setSpacing(8)
+        title = QLabel(heading)
+        title.setObjectName("cardTitle")
+        card_layout.addWidget(title)
+        status = QLabel(value)
+        status.setObjectName("cardValue")
+        status.setWordWrap(True)
+        self._status_labels[key] = status
+        card_layout.addWidget(status)
+        description = QLabel(detail)
+        description.setObjectName("cardDetail")
+        description.setWordWrap(True)
+        card_layout.addWidget(description)
+        layout.addWidget(card, 1)
+
+    def _build_chat_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 19, 0, 0)
+        layout.setSpacing(13)
+
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        labels = QVBoxLayout()
+        eyebrow = QLabel("PRIVATE BY DEFAULT")
+        eyebrow.setObjectName("eyebrow")
+        title = QLabel("Your conversation")
+        title.setObjectName("pageTitle")
+        title.setStyleSheet("font-size: 21px;")
+        labels.addWidget(eyebrow)
+        labels.addWidget(title)
+        heading.addLayout(labels)
+        heading.addStretch(1)
+        self.routing_badge = QLabel(
+            f"◈  ROUTING · {self.settings.routing_preference.value.upper()}"
+        )
+        self.routing_badge.setObjectName("connectionPill")
+        heading.addWidget(self.routing_badge)
+        layout.addLayout(heading)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.message_container = QWidget()
+        self.message_layout = QVBoxLayout(self.message_container)
+        self.message_layout.setContentsMargins(9, 8, 9, 10)
+        self.message_layout.setSpacing(12)
+        self.message_layout.addStretch(1)
+        scroll.setWidget(self.message_container)
+        self.message_scroll = scroll
+        layout.addWidget(scroll, 1)
+
+        composer = QHBoxLayout()
+        composer.setSpacing(8)
+        self.chat_input = QLineEdit()
+        self.chat_input.setObjectName("chatInput")
+        self.chat_input.setPlaceholderText("Ask Caraxes anything…")
+        self.chat_input.setAccessibleName("Message Caraxes")
+        self.chat_input.setEnabled(False)
+        self.chat_input.returnPressed.connect(self._send_message)
+        composer.addWidget(self.chat_input, 1)
+
+        self.mic_button = QPushButton("Mic · Soon")
+        self.mic_button.setObjectName("utilityButton")
+        self.mic_button.setEnabled(False)
+        self.mic_button.setToolTip("Voice features are not implemented yet.")
+        self.mic_button.setAccessibleName("Microphone, not implemented")
+        composer.addWidget(self.mic_button)
+
+        self.voice_button = QPushButton("Voice · Soon")
+        self.voice_button.setObjectName("utilityButton")
+        self.voice_button.setEnabled(False)
+        self.voice_button.setToolTip("Text-to-speech is not implemented yet.")
+        self.voice_button.setAccessibleName("Voice playback, not implemented")
+        composer.addWidget(self.voice_button)
+
+        self.send_button = QPushButton("Send  ↑")
+        self.send_button.setObjectName("primaryButton")
+        self.send_button.setEnabled(False)
+        self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_button.clicked.connect(self._send_message)
+        composer.addWidget(self.send_button)
+        layout.addLayout(composer)
+
+        notice = QLabel(
+            "AI responses can be inaccurate. Caraxes does not execute commands or change files."
+        )
+        notice.setObjectName("mutedText")
+        notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(notice)
+        return page
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 25, 0, 0)
+        layout.setSpacing(17)
+        eyebrow = QLabel("PREFERENCES")
+        eyebrow.setObjectName("eyebrow")
+        layout.addWidget(eyebrow)
+        title = QLabel("Settings")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        description = QLabel(
+            "Provider credentials are read from your environment and never shown here."
+        )
+        description.setObjectName("bodyText")
+        layout.addWidget(description)
+        layout.addWidget(
+            self._settings_row(
+                "Automatic routing",
+                f"Preference: {self.settings.routing_preference.value}. Local is preferred "
+                "for routine requests; privacy safeguards keep sensitive content local "
+                "unless explicitly permitted.",
+                "ON",
+            )
+        )
+        layout.addWidget(
+            self._settings_row(
+                "Ollama · Local",
+                f"Model: {self.settings.ollama_model}  ·  "
+                f"Endpoint: {self.settings.ollama_base_url}",
+                "Checking…",
+                "ollama",
+            )
+        )
+        layout.addWidget(
+            self._settings_row(
+                "OpenAI · Cloud",
+                f"Model: {self.settings.openai_model}  ·  "
+                "API use may incur separate charges.",
+                "Checking…",
+                "openai",
+            )
+        )
+        layout.addWidget(
+            self._settings_row(
+                "Theme",
+                "The Caraxes dark interface is active.",
+                "DARK",
+            )
+        )
+        layout.addStretch(1)
+        return page
+
+    def _settings_row(
+        self,
+        heading: str,
+        detail: str,
+        value: str,
+        status_key: str | None = None,
+    ) -> QFrame:
+        row = QFrame()
+        row.setObjectName("panelCard")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(19, 15, 19, 15)
+        text = QVBoxLayout()
+        title = QLabel(heading)
+        title.setObjectName("cardValue")
+        subtitle = QLabel(detail)
+        subtitle.setObjectName("mutedText")
+        subtitle.setWordWrap(True)
+        text.addWidget(title)
+        text.addWidget(subtitle)
+        row_layout.addLayout(text, 1)
+        value_label = QLabel(value)
+        value_label.setObjectName("brandCaption")
+        if status_key is not None:
+            self._status_labels[f"{status_key}_settings"] = value_label
+        row_layout.addWidget(value_label)
+        return row
+
+    def _build_placeholder_page(self, label: str, title: str, detail: str) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 26, 0, 0)
+        eyebrow = QLabel(label)
+        eyebrow.setObjectName("eyebrow")
+        layout.addWidget(eyebrow)
+        layout.addStretch(1)
+        card = QFrame()
+        card.setObjectName("placeholderCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(35, 38, 35, 38)
+        card_layout.setSpacing(12)
+        heading = QLabel(title)
+        heading.setObjectName("heroTitle")
+        heading.setStyleSheet("font-size: 27px;")
+        heading.setWordWrap(True)
+        message = QLabel(detail)
+        message.setObjectName("bodyText")
+        message.setWordWrap(True)
+        card_layout.addWidget(heading)
+        card_layout.addWidget(message)
+        layout.addWidget(card)
+        layout.addStretch(1)
+        return page
+
+    def _show_page(self, page_id: str) -> None:
+        pages = {
+            "home": (self.home_page, "Home"),
+            "chat": (self.chat_page, "Chat"),
+            "memory": (self.memory_page, "Memory"),
+            "automation": (self.automation_page, "Automation"),
+            "settings": (self.settings_page, "Settings"),
+        }
+        page, title = pages[page_id]
+        self.pages.setCurrentWidget(page)
+        self.page_title.setText(title)
+        for key, button in self.nav_buttons.items():
+            button.setChecked(key == page_id)
+
+    def _send_message(self) -> None:
+        text = self.chat_input.text().strip()
+        if not text or not self._worker.send_message(text):
+            return
+        self.chat_input.clear()
+        self._append_message("You", text, "user")
+        self._thinking_message = self._append_message(
+            "CARAXES", "Thinking through your request…", "assistant"
+        )
+        self._scroll_to_bottom()
+
+    def _on_response(self, response: AIResponse) -> None:
+        self._remove_thinking_message()
+        if response.success:
+            provider = (response.provider or "AI").upper()
+            source = f"{provider}  ·  {response.model or 'Configured model'}"
+            self._append_message("CARAXES", response.text, "assistant", source)
+            self._status_labels["active"].setText(
+                f"{provider}\n{response.model or 'Configured model'}"
+            )
+            self._set_assistant_state("RESPONDING")
+        else:
+            if response.provider:
+                self._status_labels["active"].setText(
+                    f"{response.provider.upper()}\nUNAVAILABLE"
+                )
+            self._append_message(
+                "NOTICE",
+                response.error or "No AI provider could complete this request.",
+                "error",
+            )
+            self._set_assistant_state("ERROR")
+        self._scroll_to_bottom()
+        self._state_reset_timer.start(1800)
+
+    def _on_request_failed(self, message: str) -> None:
+        self._remove_thinking_message()
+        self._append_message("NOTICE", message, "error")
+        self._set_assistant_state("ERROR")
+        self._scroll_to_bottom()
+        self._state_reset_timer.start(2500)
+
+    def _on_busy_changed(self, busy: bool) -> None:
+        self.send_button.setEnabled(not busy)
+        self.chat_input.setEnabled(not busy)
+        if busy:
+            self._set_assistant_state("THINKING")
+        elif self.assistant_status.text() == "THINKING  ·  WORKING":
+            self._set_assistant_state("IDLE")
+
+    def _set_assistant_state(self, state: str) -> None:
+        self.assistant_status.setText(f"{state}  ·  {'WORKING' if state == 'THINKING' else 'READY'}")
+        self.ai_core.set_state(state.lower())
+
+    def _append_message(
+        self,
+        sender: str,
+        text: str,
+        role: str,
+        detail: str | None = None,
+    ) -> QFrame:
+        bubble = QFrame()
+        bubble.setObjectName("messageBubble")
+        bubble.setProperty("role", role)
+        bubble.setMaximumWidth(740)
+        bubble_layout = QVBoxLayout(bubble)
+        bubble_layout.setContentsMargins(15, 11, 15, 12)
+        bubble_layout.setSpacing(6)
+        meta = QLabel(sender if detail is None else f"{sender}  ·  {detail}")
+        meta.setObjectName("messageMeta")
+        meta.setTextFormat(Qt.TextFormat.PlainText)
+        bubble_layout.addWidget(meta)
+        body = QLabel(text)
+        body.setObjectName("messageText")
+        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        bubble_layout.addWidget(body)
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addStretch(1) if role == "user" else None
+        row_layout.addWidget(bubble)
+        row_layout.addStretch(1) if role != "user" else None
+        index = max(0, self.message_layout.count() - 1)
+        self.message_layout.insertWidget(index, row)
+        bubble._message_row = row
+        return bubble
+
+    def _remove_thinking_message(self) -> None:
+        bubble = self._thinking_message
+        self._thinking_message = None
+        if bubble is None:
+            return
+        row = getattr(bubble, "_message_row", None)
+        if row is not None:
+            self.message_layout.removeWidget(row)
+            row.deleteLater()
+
+    def _scroll_to_bottom(self) -> None:
+        QTimer.singleShot(
+            0,
+            lambda: self.message_scroll.verticalScrollBar().setValue(
+                self.message_scroll.verticalScrollBar().maximum()
+            ),
+        )
+
+    def _worker_ready(self) -> None:
+        self.chat_input.setEnabled(True)
+        self.send_button.setEnabled(True)
+        self._worker.refresh_status()
+
+    def _on_provider_status(self, status: dict[str, object]) -> None:
+        ollama = status["ollama"]
+        openai = status["openai"]
+        assert isinstance(ollama, dict) and isinstance(openai, dict)
+
+        local_available = bool(ollama["available"])
+        cloud_available = bool(openai["available"])
+        self._status_labels["ollama"].setText(
+            f"{'ONLINE' if local_available else 'OFFLINE'}\n{ollama['model']}"
+        )
+        self._status_labels["openai"].setText(
+            f"{'ONLINE' if cloud_available else 'OFFLINE'}\n{openai['model']}"
+        )
+        self._status_labels["active"].setText(
+            f"{int(local_available) + int(cloud_available)} / 2 READY"
+        )
+        self._status_labels["ollama_settings"].setText(
+            "ONLINE" if local_available else "OFFLINE"
+        )
+        configured = bool(openai["configured"])
+        self._status_labels["openai_settings"].setText(
+            "ONLINE" if cloud_available else ("OFFLINE" if configured else "NOT SET")
+        )
+        available_count = int(local_available) + int(cloud_available)
+        self.connection_status.setText(
+            f"●  {available_count} OF 2 PROVIDERS READY"
+            if available_count
+            else "○  NO PROVIDERS AVAILABLE"
+        )
+
+    def closeEvent(self, event) -> None:
+        self._state_reset_timer.stop()
+        stopped = self._worker.shutdown()
+        if stopped:
+            event.accept()
+        else:
+            event.ignore()
+

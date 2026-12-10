@@ -14,3 +14,7 @@ runtime release.
   conversation management.
 - Added provider, routing, privacy, configuration, and conversation unit tests
   using mocked external services.
+- Added the native PySide6 dashboard and chat UI, asynchronous AI worker,
+  provider status panels, and disabled voice placeholders.
+- Added Qt UI and worker tests, plus desktop launch and installation
+  instructions.

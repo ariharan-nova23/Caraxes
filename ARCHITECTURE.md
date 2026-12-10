@@ -8,12 +8,12 @@ application orchestration, AI providers, speech, persistence, and system
 actions in separate modules. Provider and platform details stay behind
 interfaces so they can be replaced and tested independently.
 
-The proposed stack is retained: Python for the application and services;
-PySide6 and Qt WebEngine for the Windows desktop shell; HTML, CSS, and
-JavaScript for the interface; OpenAI for cloud AI; Ollama for local AI;
-Faster-Whisper for speech recognition; Edge TTS for speech generation; and
-SQLite for persistent memory. Checkpoint 2 retains the proposed stack for the
-AI core; later feature checkpoints will add their dependencies only as needed.
+The stack uses Python for services and the existing AI core, PySide6 Qt
+Widgets for the native Windows desktop shell, OpenAI for cloud AI, and Ollama
+for local AI. Checkpoint 3 uses native widgets rather than Qt WebEngine and an
+HTML/JavaScript bridge: the dashboard does not need a browser surface, and
+native widgets avoid adding a second UI-to-backend boundary. Faster-Whisper,
+Edge TTS, and SQLite remain planned for their later checkpoints.
 
 Python 3.12 is the initial compatibility baseline. Python 3.13 support will
 be verified against the selected Qt, speech, and native Windows dependencies
@@ -23,10 +23,10 @@ before it is declared supported.
 
 | Component | Responsibility |
 | --- | --- |
-| `desktop/` | Own the PySide6 application lifecycle and Qt WebEngine window. Configure a local-only UI origin and expose a narrow, typed Qt WebChannel bridge. |
-| `ui/` | Hold HTML, CSS, and JavaScript for presentation and user interaction. Send user-intent messages through the bridge; never call providers, access local files, or run commands directly. |
+| `desktop/` | Own the PySide6 application lifecycle and native Qt Widgets window. Keep widgets presentation-only; never execute model output as a system action. |
+| `ui/` | Later hold optional frontend assets. Checkpoint 3 renders the presentation directly through the desktop widgets. |
 | `app/` | Compose services, own startup/shutdown, and coordinate application-level lifecycle and cancellation. |
-| `backend/` | Implement use cases such as conversation requests and notifications. Validate bridge input and coordinate services without depending on UI implementation details. |
+| `backend/` | Future home for application use cases such as notifications, independent of UI details. Checkpoint 3 sends chat from the presentation layer to the conversation manager directly. |
 | `ai/` | Define provider contracts, provider selection, Ollama/OpenAI adapters, deterministic routing, normalized responses/errors, and bounded in-memory conversation management. Do not expose credentials to the UI. |
 | `config/` | Load and validate environment and `.env` settings, apply safe defaults, and provide redacted configuration to services. |
 | `speech/` | Later host speech capture/transcription and speech synthesis behind cancellable service interfaces. Speech work must not block the UI thread. |
@@ -37,8 +37,8 @@ before it is declared supported.
 | `tests/` | Hold unit, integration, and UI tests, grouped by the boundaries and behaviors they verify. |
 
 The AI and configuration boundaries are implemented in Checkpoint 2.
-`desktop/`, `ui/`, `speech/`, `automation/`, `system/`, `web/`, and `memory/`
-remain scaffolding for later authorized checkpoints.
+`desktop/` is implemented in Checkpoint 3. `ui/`, `speech/`, `automation/`,
+`system/`, `web/`, and `memory/` remain placeholders or future boundaries.
 
 ## Folder structure
 
@@ -62,6 +62,13 @@ caraxes/
 |       |   |-- openai_provider.py
 |       |   |-- providers.py
 |       |   `-- routing.py
+|       |-- desktop/
+|       |   |-- __init__.py
+|       |   |-- ai_core.py
+|       |   |-- app.py
+|       |   |-- main_window.py
+|       |   |-- theme.py
+|       |   `-- worker.py
 |       |-- app/
 |       |-- automation/
 |       |-- backend/
@@ -77,36 +84,39 @@ caraxes/
     `-- unit/
         |-- test_ai_routing.py
         |-- test_conversation.py
+        |-- test_desktop_ui.py
         |-- test_ollama_provider.py
         |-- test_openai_provider.py
         `-- test_settings.py
 ```
 
-The later-feature module directories and integration-test directory are
-placeholders. No desktop, speech, automation, web, or memory behavior is
-implemented in Checkpoint 2.
+The app, backend, and later-feature directories and integration-test
+directory are placeholders. No speech, automation, web, or memory behavior
+is implemented in Checkpoint 3.
 
 ## Communication flow
 
-1. A future UI sends a structured user request through the narrow application
-   bridge; the UI will not call providers directly.
-2. The conversation manager supplies the Caraxes system instruction and
+1. The native Qt Widgets chat page accepts user text and invokes the
+   presentation-facing `AIWorker`; no WebChannel or general-purpose bridge is
+   exposed.
+2. The worker runs an asyncio event loop on a dedicated `QThread`. The
+   conversation manager supplies the Caraxes system instruction and
    bounded, in-memory conversation history to the router.
-3. The router applies deterministic privacy and complexity heuristics plus the
-   configured routing preference. It checks the selected provider and invokes
-   its adapter asynchronously.
+3. The existing router applies deterministic privacy and complexity
+   heuristics plus the configured routing preference. It checks the selected
+   provider and invokes its adapter asynchronously.
 4. Local requests use Ollama's HTTP API at a validated loopback endpoint.
    Cloud requests use the official OpenAI SDK and an API key obtained from
    environment configuration.
-5. Provider replies and sanitized failures use a shared response type.
-   Eligible requests may fall back to the other provider; sensitive requests
-   are never silently sent to cloud.
+5. Provider replies and sanitized failures use a shared response type. The
+   worker emits results and status through Qt signals. Eligible requests may
+   fall back to the other provider; sensitive requests are never silently
+   sent to cloud.
 6. Speech, memory, web search, and Windows actions remain future integrations
    behind their own service boundaries.
 
-The WebEngine surface should load only the packaged local UI, use a restrictive
-Content Security Policy, and expose only the bridge methods the UI needs.
-Provider and automation work must not run on the UI thread.
+Provider and future automation work must not run on the UI thread. Worker
+shutdown cancels pending coroutines and closes provider clients.
 
 ## Configuration and secrets
 
@@ -169,9 +179,9 @@ content routed as local cannot be sent to a remote host by configuration.
   credentials.
 - **Persistence tests:** use temporary SQLite databases and verify migrations,
   consent behavior, and retention/deletion once memory is implemented.
-- **Desktop/UI tests:** exercise bridge validation and UI behavior using Qt's
-  offscreen test mode where possible; include Windows UI smoke tests when
-  native behavior is involved.
+- **Desktop/UI tests:** exercise widget initialization, navigation, message
+  rendering, provider status, and worker behavior using Qt's offscreen
+  platform; include Windows UI smoke tests when native behavior is involved.
 - **Integration tests:** test service composition with local or mocked
   dependencies; do not require cloud credentials in routine CI.
 - **Security checks:** test denied/unconfirmed sensitive actions, cancellation,
@@ -180,7 +190,8 @@ content routed as local cannot be sent to a remote host by configuration.
   linting, type checks, and focused tests for each change; add broader
   integration and packaging checks in later checkpoints.
 
-The Checkpoint 2 unit tests cover provider adapters, availability, automatic
+Checkpoint 2 tests cover provider adapters, availability, automatic
 local/cloud routing, privacy safeguards, fallback, settings validation, and
-conversation history/context bounds. They run without a live Ollama server
-or an OpenAI API key.
+conversation history/context bounds. Checkpoint 3 adds mocked desktop and
+background-worker tests. The full suite runs without a live Ollama server or
+an OpenAI API key.

@@ -1,13 +1,12 @@
 # Caraxes
 
 Caraxes is a planned hybrid AI personal assistant for Windows 10/11. The
-current implementation includes the provider-independent AI core: local
-Ollama and cloud OpenAI adapters, deterministic privacy-first routing,
-fallback, and bounded in-memory conversations. There is not yet a desktop
-application or a runnable chat UI.
+current implementation includes a native PySide6 desktop dashboard and chat
+interface, plus local Ollama and cloud OpenAI adapters, deterministic
+privacy-first routing, provider fallback, and bounded in-memory conversations.
 
-Development is checkpoint-based. Checkpoints 1 and 2 are complete; the
-desktop UI and all later capabilities remain gated on explicit approval.
+Development is checkpoint-based. Checkpoints 1, 2, and 3 are complete; all
+later capabilities remain gated on explicit approval.
 
 ## Project documents
 
@@ -21,6 +20,7 @@ desktop UI and all later capabilities remain gated on explicit approval.
 - Windows 10 or 11
 - Python 3.12 (the supported baseline)
 - Git
+- PySide6 is installed automatically as a project dependency
 - Ollama for local inference (optional to install while developing; required
   for local responses)
 - An OpenAI API key only if you choose to use cloud inference
@@ -34,9 +34,30 @@ python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-The runtime dependencies are `httpx` for async Ollama HTTP calls, `openai` for
-the official OpenAI Python SDK, and `python-dotenv` for optional local `.env`
-configuration. `pytest` is installed as a development extra.
+The runtime dependencies include PySide6 Qt Widgets for the desktop shell,
+`httpx` for async Ollama HTTP calls, `openai` for the official OpenAI Python
+SDK, and `python-dotenv` for optional local `.env` configuration.
+`pytest` and `pytest-qt` are installed as development extras.
+
+## Launch the desktop application
+
+After installation, run:
+
+```powershell
+caraxes
+```
+
+Alternatively, run the module directly:
+
+```powershell
+python -m caraxes.desktop.app
+```
+
+The interface opens even if Ollama is not installed/running or no OpenAI key
+is configured; provider availability is shown in the dashboard and Settings.
+Chat requests run on a background asyncio worker so the window remains
+responsive. Closing the window cancels pending requests and shuts down the
+provider clients.
 
 ### Local AI with Ollama
 
@@ -97,9 +118,8 @@ Run the unit suite without a running Ollama server or a real API key:
 python -m pytest -q
 ```
 
-Provider tests use mocked HTTP transports and mocked OpenAI SDK calls. The
-application currently exposes its AI services as a Python library; the
-desktop shell and user-facing chat flow are reserved for Checkpoint 3.
+Provider tests use mocked HTTP transports and mocked OpenAI SDK calls. Qt UI
+tests run using the offscreen platform and do not require a live AI provider.
 
 ## Core library example
 
@@ -137,11 +157,15 @@ async def main():
 asyncio.run(main())
 ```
 
+Voice buttons in the chat are intentionally disabled placeholders for a
+future checkpoint. Memory and automation navigation are placeholders and do
+not perform or persist actions.
+
 ## Current scope
 
 Implemented: AI provider interfaces and adapters, availability checks,
 automatic privacy-first routing, provider fallback, and bounded in-memory
 conversation context.
 
-Not implemented: desktop UI, voice, wake-word detection, Windows controls,
-automation, web search, or persistent memory.
+Not implemented: voice recording/synthesis, wake-word detection, Windows
+controls, automation, web search, or persistent memory.

@@ -11,11 +11,15 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "httpx>=0.27,<1",
     "openai>=1.50,<3",
+    "PySide6>=6.8,<7",
     "python-dotenv>=1,<2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-qt>=4.4,<5"]
+
+[project.scripts]
+caraxes = "caraxes.desktop.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

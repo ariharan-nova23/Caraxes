@@ -1,15 +1,15 @@
 # Caraxes Development Status
 
-Last updated: 2026-12-09
+Last updated: 2026-12-10
 
-Only the currently authorized checkpoint may be implemented. Checkpoint 2
+Only the currently authorized checkpoint may be implemented. Checkpoint 4
 requires explicit user approval; later checkpoints remain gated in sequence.
 
 | # | Checkpoint | Status | Scope |
 | --- | --- | --- | --- |
 | 1 | Project architecture and foundation | **Complete** | Architecture, module responsibilities, folder scaffold, configuration and testing strategy, initial documentation |
 | 2 | Core AI engine and hybrid provider integration | **Complete** | AI contracts, orchestration, local Ollama and cloud OpenAI integration |
-| 3 | Desktop user interface | Not started | PySide6/Qt WebEngine shell and frontend |
+| 3 | Desktop user interface | **Complete** | Native PySide6 desktop shell, dashboard, chat interface, and asynchronous AI integration |
 | 4 | Voice intelligence | Not started | Speech recognition and synthesis |
 | 5 | Wake-word detection | Not started | Wake-word support and listening controls |
 | 6 | Windows system control | Not started | Permission-gated Windows operations |
@@ -52,9 +52,27 @@ requires explicit user approval; later checkpoints remain gated in sequence.
 - Verified all 34 unit tests pass, Python compilation succeeds, and
   `git diff --check` passes.
 
-No desktop UI, speech service, wake-word detection, Windows control,
-internet search, automation, or persistent memory has been implemented.
+## Checkpoint 3 completion
+
+- Implemented the native PySide6 Qt Widgets desktop shell with a dark
+  charcoal/cyan theme, animated AI core, dashboard, navigation, provider
+  status, chat, Settings, and Memory/Automation placeholders.
+- Connected chat to the existing `ConversationManager` and `AIRouter`; the
+  UI does not make provider-selection decisions or display credentials.
+- Added a dedicated asyncio event-loop worker thread for provider requests and
+  availability checks. The input stays responsive, pending requests can be
+  cancelled on close, and provider clients are closed during shutdown.
+- Added explicit disabled placeholders for microphone and voice playback.
+  No recording, speech recognition, or synthesis was added.
+- Added Qt tests for initialization, navigation, provider routing, status,
+  failure display, background responsiveness, and request cancellation.
+- Documented desktop installation and launch commands.
+- Verified all 40 tests, Python compilation, application startup smoke test,
+  and `git diff --check`.
+
+No voice intelligence, wake-word detection, Windows controls, internet
+search, automation, or persistent memory has been implemented.
 
 ## Next authorization gate
 
-Wait for explicit user approval before beginning Checkpoint 3.
+Wait for explicit user approval before beginning Checkpoint 4.
