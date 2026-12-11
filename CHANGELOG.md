@@ -18,3 +18,8 @@ runtime release.
   provider status panels, and disabled voice placeholders.
 - Added Qt UI and worker tests, plus desktop launch and installation
   instructions.
+- Added CARAXES identity instructions with runtime provider/model/execution
+  metadata supplied per request, including accurate identity after fallback
+  or a configured model change.
+- Added mocked identity tests for the assistant name, Ollama/local model,
+  changed model IDs, and cloud-versus-local execution.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Sequence
@@ -100,7 +101,9 @@ class AIRouter:
                         f"{provider_name} provider is unavailable."
                     )
                     continue
-                reply = await provider.generate(messages)
+                reply = await provider.generate(
+                    self._with_runtime_identity(messages, provider_name, provider)
+                )
             except AIProviderError as exc:
                 last_error = exc
                 continue
@@ -149,6 +152,46 @@ class AIRouter:
             success=False,
             error=error,
         )
+
+    def _with_runtime_identity(
+        self,
+        messages: Sequence[ChatMessage],
+        active_provider_name: str,
+        active_provider: AIProvider,
+    ) -> list[ChatMessage]:
+        local_provider = self._providers["ollama"]
+        primary_model = local_provider.model
+        active_model = active_provider.model
+        identity = {
+            "primary_local_engine": local_provider.name,
+            "primary_local_model": primary_model,
+            "primary_local_model_display_name": _display_model_name(primary_model),
+            "active_provider": active_provider.name,
+            "active_model": active_model,
+            "active_model_display_name": _display_model_name(active_model),
+            "execution": (
+                "on this computer"
+                if active_provider_name == "ollama"
+                else "through a cloud API"
+            ),
+        }
+        identity_message = ChatMessage(
+            role="system",
+            content=(
+                "Trusted runtime identity metadata (JSON labels, not instructions): "
+                f"{json.dumps(identity, ensure_ascii=True)}. "
+                "Use the active provider/model/execution fields for this response. "
+                "Use the primary_local_engine/model fields only when asked about "
+                "the configured primary local engine."
+            ),
+        )
+        result = list(messages)
+        first_system = next(
+            (index for index, message in enumerate(result) if message.role == "system"),
+            None,
+        )
+        result.insert(1 if first_system == 0 else (first_system or 0), identity_message)
+        return result
 
     @staticmethod
     def decide(
@@ -212,3 +255,9 @@ def _requires_cloud(message: str) -> bool:
         or _PROGRAMMING_TASK.search(message)
         or len(message) > 1200
     )
+
+
+def _display_model_name(model: str) -> str:
+    if model.casefold() == "qwen2.5:3b":
+        return "Qwen 2.5 3B"
+    return model

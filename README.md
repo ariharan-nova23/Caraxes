@@ -5,8 +5,9 @@ current implementation includes a native PySide6 desktop dashboard and chat
 interface, plus local Ollama and cloud OpenAI adapters, deterministic
 privacy-first routing, provider fallback, and bounded in-memory conversations.
 
-Development is checkpoint-based. Checkpoints 1, 2, and 3 are complete; all
-later capabilities remain gated on explicit approval.
+Development is checkpoint-based. Checkpoints 1, 2, and 3 are complete. An
+identity refinement supplies accurate runtime provider/model information to
+the assistant; all later capabilities remain gated on explicit approval.
 
 ## Project documents
 
@@ -103,6 +104,12 @@ secrets into source files.
 | `CARAXES_MAX_HISTORY_MESSAGES` | `20` | Maximum in-memory user/assistant messages |
 | `CARAXES_MAX_CONTEXT_CHARS` | `24000` | Maximum characters in a provider context |
 
+CARAXES identifies itself as a personal AI assistant. For every generation
+attempt, it receives the primary local engine/model and the actual provider,
+model, and execution location selected for that response. This includes
+fallback attempts; changing the configured model changes the supplied
+identity. The model identifier `qwen2.5:3b` is displayed as Qwen 2.5 3B.
+
 Sensitive conversations are routed to Ollama even when cloud is preferred.
 Cloud processing of sensitive content requires the caller to explicitly pass
 `allow_sensitive_cloud=True`; a routing preference alone cannot grant that
@@ -123,8 +130,7 @@ tests run using the offscreen platform and do not require a live AI provider.
 
 ## Core library example
 
-The AI core can be composed by another Python application while the desktop
-shell is pending:
+The AI core can also be composed directly by another Python application:
 
 ```python
 import asyncio

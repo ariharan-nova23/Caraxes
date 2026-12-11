@@ -1,6 +1,6 @@
 # Caraxes Development Status
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 
 Only the currently authorized checkpoint may be implemented. Checkpoint 4
 requires explicit user approval; later checkpoints remain gated in sequence.
@@ -67,8 +67,17 @@ requires explicit user approval; later checkpoints remain gated in sequence.
 - Added Qt tests for initialization, navigation, provider routing, status,
   failure display, background responsiveness, and request cancellation.
 - Documented desktop installation and launch commands.
-- Verified all 40 tests, Python compilation, application startup smoke test,
-  and `git diff --check`.
+- Verified all 40 Checkpoint 1–3 tests, Python compilation, application
+  startup smoke test, and `git diff --check`.
+
+## Identity refinement
+
+- Added per-attempt provider/model/execution identity metadata, preserving
+  dynamic model selection and accurate local/cloud execution claims,
+  including provider fallback.
+- Added mocked identity tests for the assistant name, Ollama, model changes,
+  and execution location. This refinement does not advance the checkpoint
+  sequence or implement Checkpoint 4.
 
 No voice intelligence, wake-word detection, Windows controls, internet
 search, automation, or persistent memory has been implemented.

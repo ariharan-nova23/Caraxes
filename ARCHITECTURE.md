@@ -27,7 +27,7 @@ before it is declared supported.
 | `ui/` | Later hold optional frontend assets. Checkpoint 3 renders the presentation directly through the desktop widgets. |
 | `app/` | Compose services, own startup/shutdown, and coordinate application-level lifecycle and cancellation. |
 | `backend/` | Future home for application use cases such as notifications, independent of UI details. Checkpoint 3 sends chat from the presentation layer to the conversation manager directly. |
-| `ai/` | Define provider contracts, provider selection, Ollama/OpenAI adapters, deterministic routing, normalized responses/errors, and bounded in-memory conversation management. Do not expose credentials to the UI. |
+| `ai/` | Define provider contracts, provider selection, Ollama/OpenAI adapters, deterministic routing, normalized responses/errors, bounded in-memory conversation management, and trusted per-request identity metadata. Do not expose credentials to the UI. |
 | `config/` | Load and validate environment and `.env` settings, apply safe defaults, and provide redacted configuration to services. |
 | `speech/` | Later host speech capture/transcription and speech synthesis behind cancellable service interfaces. Speech work must not block the UI thread. |
 | `automation/` | Later implement narrowly scoped, allow-listed actions, permission/confirmation gates, audit events, and a reliable stop/cancel path. It must not execute arbitrary AI-generated shell commands. |
@@ -114,6 +114,14 @@ is implemented in Checkpoint 3.
    sent to cloud.
 6. Speech, memory, web search, and Windows actions remain future integrations
    behind their own service boundaries.
+
+For each generation attempt, the router adds a separate system message with
+the configured primary local engine/model and the selected provider/model and
+execution location for that specific attempt. Fallback therefore updates the
+identity metadata too. Model identifiers come from provider metadata; the
+known `qwen2.5:3b` identifier is additionally labeled `Qwen 2.5 3B`, while
+other model IDs are shown as configured rather than guessed. This metadata
+contains no API credentials or conversation contents.
 
 Provider and future automation work must not run on the UI thread. Worker
 shutdown cancels pending coroutines and closes provider clients.
