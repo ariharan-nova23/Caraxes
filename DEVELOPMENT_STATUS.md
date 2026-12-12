@@ -2,15 +2,15 @@
 
 Last updated: 2026-12-11
 
-Only the currently authorized checkpoint may be implemented. Checkpoint 4
-requires explicit user approval; later checkpoints remain gated in sequence.
+Only the currently authorized checkpoint may be implemented. Checkpoint 4 is
+complete; later checkpoints remain gated on explicit user approval.
 
 | # | Checkpoint | Status | Scope |
 | --- | --- | --- | --- |
 | 1 | Project architecture and foundation | **Complete** | Architecture, module responsibilities, folder scaffold, configuration and testing strategy, initial documentation |
 | 2 | Core AI engine and hybrid provider integration | **Complete** | AI contracts, orchestration, local Ollama and cloud OpenAI integration |
 | 3 | Desktop user interface | **Complete** | Native PySide6 desktop shell, dashboard, chat interface, and asynchronous AI integration |
-| 4 | Voice intelligence | Not started | Speech recognition and synthesis |
+| 4 | Voice intelligence | **Complete** | Local speech recognition and offline speech synthesis |
 | 5 | Wake-word detection | Not started | Wake-word support and listening controls |
 | 6 | Windows system control | Not started | Permission-gated Windows operations |
 | 7 | Internet intelligence | Not started | Web search and retrieval |
@@ -79,9 +79,29 @@ requires explicit user approval; later checkpoints remain gated in sequence.
   and execution location. This refinement does not advance the checkpoint
   sequence or implement Checkpoint 4.
 
-No voice intelligence, wake-word detection, Windows controls, internet
-search, automation, or persistent memory has been implemented.
+## Checkpoint 4 completion
+
+- Added bounded, in-memory microphone capture using sounddevice and local
+  Faster-Whisper transcription. Audio is not saved and model loading is lazy;
+  no model download occurs automatically.
+- Added offline Piper synthesis with automatic built-in Windows SAPI fallback
+  and sounddevice playback, including mute and stop controls, local voice
+  status, and actionable missing-model/device errors.
+- Added a dedicated voice worker for microphone, transcription, synthesis,
+  and playback work, keeping the UI thread responsive. Capture and playback
+  can be stopped; an in-progress Faster-Whisper inference cannot be interrupted
+  inside the native model call, though its result is discarded during shutdown.
+- Connected recognized speech to the existing conversation manager and
+  router. Voice requests explicitly disable cloud selection and fallback,
+  even for complex transcripts. Typed conversation routing remains automatic.
+- Added local voice configuration, manual model installation/storage
+  instructions, privacy and network disclosures, and mocked service/UI tests.
+- Verified all 62 tests pass, Python compilation succeeds, and
+  `git diff --check` passes. Desktop launch smoke verification is pending.
+
+Wake-word detection, Windows controls, internet search, automation, and
+persistent memory have not been implemented.
 
 ## Next authorization gate
 
-Wait for explicit user approval before beginning Checkpoint 4.
+Wait for explicit user approval before beginning Checkpoint 5.

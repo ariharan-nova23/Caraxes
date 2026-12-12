@@ -23,3 +23,13 @@ runtime release.
   or a configured model change.
 - Added mocked identity tests for the assistant name, Ollama/local model,
   changed model IDs, and cloud-versus-local execution.
+- Added local Faster-Whisper speech recognition, in-memory microphone capture,
+  offline Piper synthesis with built-in Windows SAPI fallback, sounddevice
+  playback, and background voice processing with recording/playback stop
+  controls.
+- Connected voice transcripts to the existing conversation manager with
+  per-request cloud routing and fallback disabled, preserving typed-chat
+  routing and preventing silent cloud transmission of recognized speech.
+- Added voice model path/device/recording configuration, manual model download
+  and storage guidance, microphone privacy disclosures, and mocked voice/UI
+  tests.

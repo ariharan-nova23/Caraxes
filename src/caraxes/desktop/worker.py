@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from caraxes.ai.conversation import ConversationManager
 from caraxes.ai.exceptions import AIProviderError, ConversationInputError
+from caraxes.config import RoutingPreference
 from caraxes.ai.providers import AIProvider
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,13 @@ class AIWorker(QThread):
             loop.close()
             self._loop = None
 
-    def send_message(self, message: str) -> bool:
+    def send_message(
+        self,
+        message: str,
+        *,
+        preference: RoutingPreference | None = None,
+        allow_cloud: bool = True,
+    ) -> bool:
         with self._lock:
             if self._stopping or self._loop is None:
                 return False
@@ -69,7 +76,12 @@ class AIWorker(QThread):
                 return False
             try:
                 future = asyncio.run_coroutine_threadsafe(
-                    self._conversation.send(message), self._loop
+                    self._conversation.send(
+                        message,
+                        preference=preference,
+                        allow_cloud=allow_cloud,
+                    ),
+                    self._loop,
                 )
             except RuntimeError:
                 return False

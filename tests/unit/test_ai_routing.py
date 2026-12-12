@@ -165,6 +165,24 @@ def test_cloud_failure_falls_back_to_local():
     asyncio.run(run())
 
 
+def test_local_only_request_does_not_fall_back_to_cloud_when_local_is_down():
+    async def run():
+        router, _, cloud = _router(
+            local=FakeProvider("ollama", "local-model", available=False)
+        )
+        response = await router.respond(
+            [ChatMessage("user", "Debug this complex Python traceback.")],
+            preference=RoutingPreference.LOCAL,
+            allow_cloud=False,
+        )
+        assert not response.success
+        assert "No AI provider" not in response.error
+        assert "unavailable" in response.error.lower() or "on-device" in response.error.lower()
+        assert not cloud.calls
+
+    asyncio.run(run())
+
+
 def test_past_private_context_also_prevents_cloud_routing():
     async def run():
         router, local, cloud = _router()

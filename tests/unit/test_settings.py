@@ -1,6 +1,11 @@
 import pytest
 
-from caraxes.config import InvalidConfigurationError, RoutingPreference, Settings
+from caraxes.config import (
+    InvalidConfigurationError,
+    RoutingPreference,
+    Settings,
+    TTSBackend,
+)
 
 
 def test_settings_load_dotenv_and_environment_precedence(tmp_path):
@@ -29,6 +34,7 @@ def test_settings_load_dotenv_and_environment_precedence(tmp_path):
         {"CARAXES_PROVIDER_TIMEOUT_SECONDS": "nan"},
         {"CARAXES_MAX_HISTORY_MESSAGES": "1"},
         {"OPENAI_MODEL": "  "},
+        {"CARAXES_TTS_BACKEND": "cloud-tts"},
     ],
 )
 def test_invalid_environment_configuration_is_rejected(values):
@@ -48,3 +54,16 @@ def test_model_names_and_loopback_endpoint_are_configurable():
     assert settings.ollama_base_url == "http://127.0.0.2:11434"
     assert settings.ollama_model == "custom-local"
     assert settings.openai_model == "custom-cloud"
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, TTSBackend.AUTO),
+        ({"CARAXES_TTS_BACKEND": "PIPER"}, TTSBackend.PIPER),
+        ({"CARAXES_TTS_BACKEND": " sapi "}, TTSBackend.SAPI),
+    ],
+)
+def test_tts_backend_defaults_and_is_configurable(env, expected):
+    settings = Settings.from_env(environ=env)
+    assert settings.tts_backend is expected

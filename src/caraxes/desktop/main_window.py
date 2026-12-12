@@ -22,10 +22,15 @@ from PySide6.QtWidgets import (
 from caraxes.ai.conversation import ConversationManager
 from caraxes.ai.messages import AIResponse
 from caraxes.ai.providers import AIProvider
-from caraxes.config import Settings
+from caraxes.config import RoutingPreference, Settings
 from caraxes.desktop.ai_core import AICoreWidget
 from caraxes.desktop.theme import DARK_THEME
 from caraxes.desktop.worker import AIWorker
+from caraxes.speech.microphone import SoundDeviceMicrophone
+from caraxes.speech.piper import SoundDevicePlayback
+from caraxes.speech.transcriber import FasterWhisperTranscriber
+from caraxes.speech.tts import create_synthesizer
+from caraxes.speech.worker import VoiceWorker
 
 
 class MainWindow(QMainWindow):
@@ -37,6 +42,7 @@ class MainWindow(QMainWindow):
         conversation: ConversationManager,
         local_provider: AIProvider,
         cloud_provider: AIProvider,
+        voice_worker: VoiceWorker | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -47,12 +53,28 @@ class MainWindow(QMainWindow):
             cloud_provider,
             self,
         )
+        self._voice_worker = voice_worker or VoiceWorker(
+            SoundDeviceMicrophone(
+                max_duration_seconds=settings.max_recording_seconds,
+            ),
+            FasterWhisperTranscriber(settings),
+            create_synthesizer(settings),
+            SoundDevicePlayback(),
+            self,
+        )
+        self._muted = False
+        self._voice_state = "idle"
         self._thinking_message: QFrame | None = None
         self._status_labels: dict[str, QLabel] = {}
         self._state_reset_timer = QTimer(self)
         self._state_reset_timer.setSingleShot(True)
         self._state_reset_timer.timeout.connect(
             lambda: self._set_assistant_state("IDLE")
+        )
+        self._voice_notice_reset_timer = QTimer(self)
+        self._voice_notice_reset_timer.setSingleShot(True)
+        self._voice_notice_reset_timer.timeout.connect(
+            lambda: self.voice_notice.setStyleSheet("")
         )
         self._set_up_window()
         self._build_shell()
@@ -61,7 +83,12 @@ class MainWindow(QMainWindow):
         self._worker.busy_changed.connect(self._on_busy_changed)
         self._worker.request_failed.connect(self._on_request_failed)
         self._worker.ready.connect(self._worker_ready)
+        self._voice_worker.state_changed.connect(self._on_voice_state)
+        self._voice_worker.transcription_ready.connect(self._on_transcription)
+        self._voice_worker.voice_error.connect(self._on_voice_error)
+        self._voice_worker.ready.connect(self._voice_worker_ready)
         self._worker.start()
+        self._voice_worker.start()
 
     @property
     def worker(self) -> AIWorker:
@@ -320,6 +347,36 @@ class MainWindow(QMainWindow):
         self.message_scroll = scroll
         layout.addWidget(scroll, 1)
 
+        voice_toolbar = QHBoxLayout()
+        voice_toolbar.setSpacing(9)
+        self.voice_status_label = QLabel("VOICE IDLE  ·  LOCAL PROCESSING")
+        self.voice_status_label.setObjectName("mutedText")
+        self.voice_status_label.setAccessibleName("Voice interaction status")
+        voice_toolbar.addWidget(self.voice_status_label, 1)
+
+        self.mute_button = QPushButton("◖  Mute")
+        self.mute_button.setObjectName("utilityButton")
+        self.mute_button.setCheckable(True)
+        self.mute_button.setToolTip("Mute or enable offline speech playback.")
+        self.mute_button.clicked.connect(self._toggle_mute)
+        voice_toolbar.addWidget(self.mute_button)
+
+        self.stop_speaking_button = QPushButton("■  Stop speaking")
+        self.stop_speaking_button.setObjectName("utilityButton")
+        self.stop_speaking_button.setEnabled(False)
+        self.stop_speaking_button.setToolTip("Stop current speech playback.")
+        self.stop_speaking_button.clicked.connect(self._voice_worker.stop_speaking)
+        voice_toolbar.addWidget(self.stop_speaking_button)
+        layout.addLayout(voice_toolbar)
+
+        self.voice_notice = QLabel(
+            "Voice processing and voice chat stay on this computer. "
+            "Model downloads are manual; recordings are not saved."
+        )
+        self.voice_notice.setObjectName("mutedText")
+        self.voice_notice.setWordWrap(True)
+        layout.addWidget(self.voice_notice)
+
         composer = QHBoxLayout()
         composer.setSpacing(8)
         self.chat_input = QLineEdit()
@@ -330,19 +387,15 @@ class MainWindow(QMainWindow):
         self.chat_input.returnPressed.connect(self._send_message)
         composer.addWidget(self.chat_input, 1)
 
-        self.mic_button = QPushButton("Mic · Soon")
+        self.mic_button = QPushButton("●  Start listening")
         self.mic_button.setObjectName("utilityButton")
         self.mic_button.setEnabled(False)
-        self.mic_button.setToolTip("Voice features are not implemented yet.")
-        self.mic_button.setAccessibleName("Microphone, not implemented")
+        self.mic_button.setToolTip(
+            "Start local microphone capture. Click again to stop and transcribe."
+        )
+        self.mic_button.setAccessibleName("Start microphone listening")
+        self.mic_button.clicked.connect(self._toggle_listening)
         composer.addWidget(self.mic_button)
-
-        self.voice_button = QPushButton("Voice · Soon")
-        self.voice_button.setObjectName("utilityButton")
-        self.voice_button.setEnabled(False)
-        self.voice_button.setToolTip("Text-to-speech is not implemented yet.")
-        self.voice_button.setAccessibleName("Voice playback, not implemented")
-        composer.addWidget(self.voice_button)
 
         self.send_button = QPushButton("Send  ↑")
         self.send_button.setObjectName("primaryButton")
@@ -480,12 +533,22 @@ class MainWindow(QMainWindow):
         for key, button in self.nav_buttons.items():
             button.setChecked(key == page_id)
 
-    def _send_message(self) -> None:
+    def _send_message(
+        self,
+        *,
+        preference: RoutingPreference | None = None,
+        allow_cloud: bool = True,
+        sender: str = "You",
+    ) -> None:
         text = self.chat_input.text().strip()
-        if not text or not self._worker.send_message(text):
+        if not text or not self._worker.send_message(
+            text,
+            preference=preference,
+            allow_cloud=allow_cloud,
+        ):
             return
         self.chat_input.clear()
-        self._append_message("You", text, "user")
+        self._append_message(sender, text, "user")
         self._thinking_message = self._append_message(
             "CARAXES", "Thinking through your request…", "assistant"
         )
@@ -501,6 +564,8 @@ class MainWindow(QMainWindow):
                 f"{provider}\n{response.model or 'Configured model'}"
             )
             self._set_assistant_state("RESPONDING")
+            if not self._muted:
+                self._voice_worker.speak(response.text)
         else:
             if response.provider:
                 self._status_labels["active"].setText(
@@ -594,6 +659,75 @@ class MainWindow(QMainWindow):
         self.send_button.setEnabled(True)
         self._worker.refresh_status()
 
+    def _voice_worker_ready(self) -> None:
+        self.mic_button.setEnabled(True)
+        self._on_voice_state("idle")
+
+    def _toggle_listening(self) -> None:
+        self.voice_notice.clear()
+        if self._voice_state in {"listening", "processing"}:
+            self._voice_worker.stop_listening()
+            return
+        self.mic_button.setEnabled(False)
+        if not self._voice_worker.start_listening():
+            self.mic_button.setEnabled(True)
+            self._on_voice_error("Voice input is still starting. Try again.")
+
+    def _toggle_mute(self, muted: bool) -> None:
+        self._muted = muted
+        self.mute_button.setText("◖  Unmute" if muted else "◖  Mute")
+        self.voice_status_label.setText(
+            f"VOICE {self._voice_state.upper()}  ·  {'MUTED' if muted else 'LOCAL AUDIO'}"
+        )
+        if muted:
+            self._voice_worker.stop_speaking()
+
+    def _on_voice_state(self, state: str) -> None:
+        self._voice_state = state
+        labels = {
+            "idle": "VOICE IDLE",
+            "listening": "LISTENING  ·  SPEAK NOW",
+            "processing": "PROCESSING  ·  TRANSCRIBING LOCALLY",
+            "speaking": "SPEAKING  ·  OFFLINE VOICE",
+        }
+        self.voice_status_label.setText(
+            f"{labels.get(state, 'VOICE ' + state.upper())}  ·  "
+            f"{'MUTED' if self._muted else 'LOCAL AUDIO'}"
+        )
+        self.mic_button.setEnabled(state not in {"processing"})
+        self.mic_button.setText(
+            "■  Stop listening"
+            if state == "listening"
+            else ("◌  Transcribing…" if state == "processing" else "●  Start listening")
+        )
+        self.stop_speaking_button.setEnabled(state == "speaking" and not self._muted)
+
+    def _on_transcription(self, text: str) -> None:
+        self.chat_input.setText(text)
+        self._show_page("chat")
+        if not self._worker.send_message(
+            text,
+            preference=RoutingPreference.LOCAL,
+            allow_cloud=False,
+        ):
+            self.voice_notice.setText(
+                "Speech recognized and left in the message box because Caraxes is busy."
+            )
+            self.chat_input.setFocus()
+            return
+        self.chat_input.clear()
+        self._append_message("YOU · VOICE", text, "user")
+        self._thinking_message = self._append_message(
+            "CARAXES", "Thinking through your request…", "assistant"
+        )
+        self._scroll_to_bottom()
+
+    def _on_voice_error(self, message: str) -> None:
+        self.voice_notice.setText(message)
+        self.voice_notice.setStyleSheet("color: #ff8296;")
+        self._on_voice_state("error")
+        self._voice_notice_reset_timer.start(5000)
+
     def _on_provider_status(self, status: dict[str, object]) -> None:
         ollama = status["ollama"]
         openai = status["openai"]
@@ -626,8 +760,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._state_reset_timer.stop()
-        stopped = self._worker.shutdown()
-        if stopped:
+        self._voice_notice_reset_timer.stop()
+        voice_stopped = self._voice_worker.shutdown()
+        ai_stopped = self._worker.shutdown()
+        if voice_stopped and ai_stopped:
             event.accept()
         else:
             event.ignore()

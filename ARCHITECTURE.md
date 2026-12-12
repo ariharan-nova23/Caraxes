@@ -12,8 +12,9 @@ The stack uses Python for services and the existing AI core, PySide6 Qt
 Widgets for the native Windows desktop shell, OpenAI for cloud AI, and Ollama
 for local AI. Checkpoint 3 uses native widgets rather than Qt WebEngine and an
 HTML/JavaScript bridge: the dashboard does not need a browser surface, and
-native widgets avoid adding a second UI-to-backend boundary. Faster-Whisper,
-Edge TTS, and SQLite remain planned for their later checkpoints.
+native widgets avoid adding a second UI-to-backend boundary. Checkpoint 4 adds
+Faster-Whisper, Piper (with built-in Windows SAPI fallback), and sounddevice
+for local/offline voice; SQLite remains planned for its later checkpoint.
 
 Python 3.12 is the initial compatibility baseline. Python 3.13 support will
 be verified against the selected Qt, speech, and native Windows dependencies
@@ -29,7 +30,7 @@ before it is declared supported.
 | `backend/` | Future home for application use cases such as notifications, independent of UI details. Checkpoint 3 sends chat from the presentation layer to the conversation manager directly. |
 | `ai/` | Define provider contracts, provider selection, Ollama/OpenAI adapters, deterministic routing, normalized responses/errors, bounded in-memory conversation management, and trusted per-request identity metadata. Do not expose credentials to the UI. |
 | `config/` | Load and validate environment and `.env` settings, apply safe defaults, and provide redacted configuration to services. |
-| `speech/` | Later host speech capture/transcription and speech synthesis behind cancellable service interfaces. Speech work must not block the UI thread. |
+| `speech/` | Capture microphone audio in memory, transcribe with the configured local Faster-Whisper model, and synthesize/play audio offline using Piper or built-in Windows SAPI. Keep model loading lazy and all blocking audio/model work off the UI thread. |
 | `automation/` | Later implement narrowly scoped, allow-listed actions, permission/confirmation gates, audit events, and a reliable stop/cancel path. It must not execute arbitrary AI-generated shell commands. |
 | `system/` | Later provide explicit Windows integrations such as application launch and system status, with permission checks and clear error reporting. |
 | `web/` | Later encapsulate approved internet search/retrieval providers and their network policy. |
@@ -37,8 +38,9 @@ before it is declared supported.
 | `tests/` | Hold unit, integration, and UI tests, grouped by the boundaries and behaviors they verify. |
 
 The AI and configuration boundaries are implemented in Checkpoint 2.
-`desktop/` is implemented in Checkpoint 3. `ui/`, `speech/`, `automation/`,
-`system/`, `web/`, and `memory/` remain placeholders or future boundaries.
+`desktop/` is implemented in Checkpoint 3; `speech/` is implemented in
+Checkpoint 4. `ui/`, `automation/`, `system/`, `web/`, and `memory/` remain
+placeholders or future boundaries.
 
 ## Folder structure
 
@@ -62,6 +64,8 @@ caraxes/
 |       |   |-- openai_provider.py
 |       |   |-- providers.py
 |       |   `-- routing.py
+|       |-- config/
+|       |   `-- settings.py
 |       |-- desktop/
 |       |   |-- __init__.py
 |       |   |-- ai_core.py
@@ -69,13 +73,20 @@ caraxes/
 |       |   |-- main_window.py
 |       |   |-- theme.py
 |       |   `-- worker.py
+|       |-- speech/
+|       |   |-- errors.py
+|       |   |-- microphone.py
+|       |   |-- piper.py
+|       |   |-- protocols.py
+|       |   |-- sapi.py
+|       |   |-- transcriber.py
+|       |   |-- tts.py
+|       |   |-- wav.py
+|       |   `-- worker.py
 |       |-- app/
 |       |-- automation/
 |       |-- backend/
-|       |-- config/
-|       |-- desktop/
 |       |-- memory/
-|       |-- speech/
 |       |-- system/
 |       |-- ui/
 |       `-- web/
@@ -87,33 +98,43 @@ caraxes/
         |-- test_desktop_ui.py
         |-- test_ollama_provider.py
         |-- test_openai_provider.py
+        |-- test_voice_services.py
         `-- test_settings.py
 ```
 
 The app, backend, and later-feature directories and integration-test
-directory are placeholders. No speech, automation, web, or memory behavior
-is implemented in Checkpoint 3.
+directory are placeholders. Automation, web, and memory behavior is not
+implemented in Checkpoint 4.
 
 ## Communication flow
 
-1. The native Qt Widgets chat page accepts user text and invokes the
-   presentation-facing `AIWorker`; no WebChannel or general-purpose bridge is
-   exposed.
-2. The worker runs an asyncio event loop on a dedicated `QThread`. The
-   conversation manager supplies the Caraxes system instruction and
-   bounded, in-memory conversation history to the router.
-3. The existing router applies deterministic privacy and complexity
-   heuristics plus the configured routing preference. It checks the selected
-   provider and invokes its adapter asynchronously.
-4. Local requests use Ollama's HTTP API at a validated loopback endpoint.
-   Cloud requests use the official OpenAI SDK and an API key obtained from
-   environment configuration.
+1. The native Qt Widgets chat page accepts text through the presentation-facing
+   `AIWorker`; voice controls invoke a separate `VoiceWorker`. No WebChannel or
+   general-purpose bridge is exposed.
+2. `VoiceWorker` captures mono 16 kHz audio in memory through sounddevice,
+   transcribes it with Faster-Whisper, then emits recognized text to the UI.
+   The UI submits that text through the same conversation manager as typed
+   input, with cloud routing and cloud fallback explicitly disabled for that
+   request.
+3. Typed requests continue through the existing automatic privacy/complexity
+   router and may use its established provider fallback. Voice requests are
+   local-only; if Ollama is unavailable, the UI displays a provider error
+   without sending the transcript to OpenAI.
+4. The conversation manager supplies the Caraxes system instruction and
+   bounded, in-memory history. The `AIWorker` runs its asyncio event loop on a
+   dedicated `QThread`; provider adapters use Ollama's local HTTP API or the
+   official OpenAI SDK as selected by the router.
 5. Provider replies and sanitized failures use a shared response type. The
-   worker emits results and status through Qt signals. Eligible requests may
-   fall back to the other provider; sensitive requests are never silently
-   sent to cloud.
-6. Speech, memory, web search, and Windows actions remain future integrations
-   behind their own service boundaries.
+   UI displays the response and sends it to the local speech synthesizer
+   (Piper with automatic Windows SAPI fallback in `auto` mode) unless muted.
+   Microphone capture, transcription, synthesis, and playback never block the
+   UI thread and can be stopped/cancelled.
+6. Audio buffers and synthesized WAV data are held in memory and discarded;
+   the application does not persist recordings. Voice models are loaded only
+   from configured local paths and are never downloaded by the application.
+   Model installation itself requires a user-initiated internet download.
+7. Memory, web search, and Windows actions remain future integrations behind
+   their own service boundaries.
 
 For each generation attempt, the router adds a separate system message with
 the configured primary local engine/model and the selected provider/model and
@@ -149,6 +170,12 @@ Environment variables:
 | `CARAXES_PROVIDER_TIMEOUT_SECONDS` | Provider request timeout | No |
 | `CARAXES_MAX_HISTORY_MESSAGES` | In-memory history limit | No |
 | `CARAXES_MAX_CONTEXT_CHARS` | Provider context size limit | No |
+| `CARAXES_WHISPER_MODEL_PATH` | Local Faster-Whisper model directory | No |
+| `CARAXES_WHISPER_DEVICE` | Faster-Whisper execution device (`cpu` or `cuda`) | No |
+| `CARAXES_WHISPER_COMPUTE_TYPE` | Faster-Whisper precision mode | No |
+| `CARAXES_TTS_BACKEND` | Offline TTS backend (`auto`, `piper`, or `sapi`) | No |
+| `CARAXES_PIPER_VOICE_PATH` | Local Piper `.onnx` voice model path | No |
+| `CARAXES_MAX_RECORDING_SECONDS` | Maximum in-memory recording duration | No |
 
 `Settings.from_env()` reads `.env` when present and overlays process
 environment values. `.env.example` contains no credentials. A developer may
@@ -201,5 +228,7 @@ content routed as local cannot be sent to a remote host by configuration.
 Checkpoint 2 tests cover provider adapters, availability, automatic
 local/cloud routing, privacy safeguards, fallback, settings validation, and
 conversation history/context bounds. Checkpoint 3 adds mocked desktop and
-background-worker tests. The full suite runs without a live Ollama server or
-an OpenAI API key.
+background-worker tests. Checkpoint 4 adds mocked microphone, local
+transcription, offline synthesis, playback, cancellation, and voice-to-AI
+integration tests. The full suite runs without a live Ollama server, OpenAI
+API key, microphone, or downloaded speech models.

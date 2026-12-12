@@ -57,6 +57,7 @@ class ConversationManager:
         *,
         preference: RoutingPreference | None = None,
         allow_sensitive_cloud: bool = False,
+        allow_cloud: bool = True,
     ) -> AIResponse:
         user_message = ChatMessage(role="user", content=message)
         candidate = [*self._history, user_message]
@@ -74,6 +75,7 @@ class ConversationManager:
             messages,
             preference=preference,
             allow_sensitive_cloud=allow_sensitive_cloud,
+            allow_cloud=allow_cloud,
         )
         if response.success:
             self._history = [*candidate, ChatMessage(role="assistant", content=response.text)]

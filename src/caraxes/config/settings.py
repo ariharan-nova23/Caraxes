@@ -24,6 +24,20 @@ class RoutingPreference(str, Enum):
     CLOUD = "cloud"
 
 
+class TTSBackend(str, Enum):
+    AUTO = "auto"
+    PIPER = "piper"
+    SAPI = "sapi"
+
+
+def _default_app_data_dir() -> Path:
+    if os.name == "nt":
+        root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return root / "Caraxes"
+
+
 def _validate_local_endpoint(value: str) -> str:
     try:
         parsed = urlsplit(value)
@@ -81,6 +95,18 @@ def _positive_integer(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _configured_path(
+    env: Mapping[str, str],
+    name: str,
+    default: Path | None,
+) -> Path | None:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    return Path(value).expanduser() if value else None
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Validated settings; API credentials are kept out of repr output."""
@@ -93,6 +119,12 @@ class Settings:
     provider_timeout_seconds: float = 30.0
     max_history_messages: int = 20
     max_context_chars: int = 24000
+    whisper_model_path: Path | None = None
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    piper_voice_path: Path | None = None
+    tts_backend: TTSBackend = TTSBackend.AUTO
+    max_recording_seconds: int = 30
 
     def __post_init__(self) -> None:
         if isinstance(self.routing_preference, str):
@@ -109,6 +141,21 @@ class Settings:
                 ) from exc
         elif not isinstance(self.routing_preference, RoutingPreference):
             raise InvalidConfigurationError("Routing preference is invalid.")
+
+        if isinstance(self.tts_backend, str):
+            try:
+                object.__setattr__(
+                    self,
+                    "tts_backend",
+                    TTSBackend(self.tts_backend.strip().lower()),
+                )
+            except ValueError as exc:
+                allowed = ", ".join(item.value for item in TTSBackend)
+                raise InvalidConfigurationError(
+                    f"CARAXES_TTS_BACKEND must be one of: {allowed}."
+                ) from exc
+        elif not isinstance(self.tts_backend, TTSBackend):
+            raise InvalidConfigurationError("TTS backend is invalid.")
 
         object.__setattr__(
             self, "ollama_base_url", _validate_local_endpoint(self.ollama_base_url)
@@ -130,6 +177,24 @@ class Settings:
             )
         if self.max_context_chars <= 0:
             raise InvalidConfigurationError("CARAXES_MAX_CONTEXT_CHARS must be positive.")
+        if self.whisper_device not in {"cpu", "cuda"}:
+            raise InvalidConfigurationError(
+                "CARAXES_WHISPER_DEVICE must be cpu or cuda."
+            )
+        if self.whisper_compute_type not in {
+            "int8",
+            "int8_float16",
+            "int8_float32",
+            "float16",
+            "float32",
+        }:
+            raise InvalidConfigurationError(
+                "CARAXES_WHISPER_COMPUTE_TYPE is not supported."
+            )
+        if self.max_recording_seconds <= 0:
+            raise InvalidConfigurationError(
+                "CARAXES_MAX_RECORDING_SECONDS must be positive."
+            )
 
     def __repr__(self) -> str:
         return (
@@ -175,11 +240,22 @@ class Settings:
                 f"CARAXES_ROUTING_PREFERENCE must be one of: {allowed}."
             ) from exc
 
+        try:
+            tts_backend = TTSBackend(
+                values.get("CARAXES_TTS_BACKEND", "auto").strip().lower()
+            )
+        except ValueError as exc:
+            allowed = ", ".join(item.value for item in TTSBackend)
+            raise InvalidConfigurationError(
+                f"CARAXES_TTS_BACKEND must be one of: {allowed}."
+            ) from exc
+
         model = values.get("OPENAI_MODEL", "gpt-4o-mini").strip()
         if not model:
             raise InvalidConfigurationError("OPENAI_MODEL must not be empty.")
 
         api_key = values.get("OPENAI_API_KEY", "").strip() or None
+        app_data = _default_app_data_dir()
         return cls(
             routing_preference=preference,
             ollama_base_url=values.get(
@@ -196,5 +272,23 @@ class Settings:
             ),
             max_context_chars=_positive_integer(
                 values, "CARAXES_MAX_CONTEXT_CHARS", 24000
+            ),
+            whisper_model_path=_configured_path(
+                values,
+                "CARAXES_WHISPER_MODEL_PATH",
+                app_data / "models" / "faster-whisper-base",
+            ),
+            whisper_device=values.get("CARAXES_WHISPER_DEVICE", "cpu").strip().lower(),
+            whisper_compute_type=values.get(
+                "CARAXES_WHISPER_COMPUTE_TYPE", "int8"
+            ).strip().lower(),
+            piper_voice_path=_configured_path(
+                values,
+                "CARAXES_PIPER_VOICE_PATH",
+                app_data / "voices" / "en_US-lessac-medium.onnx",
+            ),
+            tts_backend=tts_backend,
+            max_recording_seconds=_positive_integer(
+                values, "CARAXES_MAX_RECORDING_SECONDS", 30
             ),
         )

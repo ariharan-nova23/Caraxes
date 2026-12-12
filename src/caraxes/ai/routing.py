@@ -75,6 +75,7 @@ class AIRouter:
         *,
         preference: RoutingPreference | None = None,
         allow_sensitive_cloud: bool = False,
+        allow_cloud: bool = True,
     ) -> AIResponse:
         if not messages or messages[-1].role != "user":
             raise ValueError("The last message must be a user message.")
@@ -82,10 +83,14 @@ class AIRouter:
         sensitive = self._contains_sensitive_content(messages)
         selected_preference = preference or self.settings.routing_preference
         decision = self.decide(
-            messages[-1].content, sensitive, selected_preference, allow_sensitive_cloud
+            messages[-1].content,
+            sensitive,
+            selected_preference,
+            allow_sensitive_cloud,
+            allow_cloud,
         )
         provider_order = [decision.provider]
-        fallback_allowed = not sensitive or allow_sensitive_cloud
+        fallback_allowed = allow_cloud and (not sensitive or allow_sensitive_cloud)
         if fallback_allowed:
             alternate = "openai" if decision.provider == "ollama" else "ollama"
             provider_order.append(alternate)
@@ -199,7 +204,15 @@ class AIRouter:
         is_sensitive: bool,
         preference: RoutingPreference,
         allow_sensitive_cloud: bool,
+        allow_cloud: bool = True,
     ) -> RoutingDecision:
+        if not allow_cloud:
+            return RoutingDecision(
+                provider="ollama",
+                reason="Selected on-device processing for this request.",
+                reason_code="local_only",
+                is_sensitive=is_sensitive,
+            )
         if is_sensitive and not allow_sensitive_cloud:
             return RoutingDecision(
                 provider="ollama",
