@@ -14,12 +14,14 @@ from caraxes.speech.errors import (
     SpeechSynthesisError,
     TranscriptionError,
 )
-from caraxes.speech.microphone import SoundDeviceMicrophone
-from caraxes.speech import piper, sapi, transcriber
+from caraxes.speech.microphone import RollingAudioBuffer, SoundDeviceMicrophone
+from caraxes.speech import piper, sapi, transcriber, vad
 from caraxes.speech.piper import PiperSynthesizer, SoundDevicePlayback
 from caraxes.speech.sapi import WindowsSapiSynthesizer
 from caraxes.speech.transcriber import FasterWhisperTranscriber
 from caraxes.speech.tts import FallbackSynthesizer, create_synthesizer
+from caraxes.speech.vad import SileroVadDetector, VAD_CONTEXT_SAMPLES, VAD_FRAME_SAMPLES
+from caraxes.speech.wake_word import VadWhisperWakeWordDetector, matches_wake_phrase
 from caraxes.speech.worker import VoiceWorker
 
 
@@ -683,3 +685,919 @@ def test_voice_worker_cancels_active_synthesizer_on_stop_speaking(qtbot):
     qtbot.waitUntil(lambda: worker._speech_task is None, timeout=3000)
     assert errors == []
     assert worker.shutdown()
+
+
+def test_voice_worker_wake_word_is_disabled_by_default(qtbot):
+    class NeverCalledWakeDetector:
+        def wait_for_wake_word(self, stop_event):
+            raise AssertionError("Wake detector must not start when wake_word_enabled=False")
+
+    worker = VoiceWorker(
+        BlockingMicrophone(),
+        MockTranscriber(),
+        MockSynthesizer(),
+        BlockingPlayback(),
+        wake_detector=NeverCalledWakeDetector(),
+        wake_word_enabled=False,
+    )
+    worker.start()
+    _wait_worker_ready(qtbot, worker)
+    assert worker._wake_task is None
+    assert worker.shutdown()
+
+    with pytest.raises(ValueError, match="wake_detector is required"):
+        VoiceWorker(
+            BlockingMicrophone(),
+            MockTranscriber(),
+            MockSynthesizer(),
+            BlockingPlayback(),
+            wake_word_enabled=True,
+        )
+
+
+def test_voice_worker_wake_word_command_local_routing_tts_and_standby_resume(qtbot):
+    import asyncio
+    from caraxes.ai.conversation import ConversationManager
+    from caraxes.ai.messages import ProviderReply
+    from caraxes.ai.routing import AIRouter
+    from caraxes.config import RoutingPreference
+
+    class TrackingLocalProvider:
+        name = "ollama"
+        model = "qwen2.5:3b"
+
+        def __init__(self):
+            self.calls = []
+
+        async def is_available(self):
+            return True
+
+        async def generate(self, messages):
+            self.calls.append(messages)
+            return ProviderReply(text="Local wake reply.", model="qwen2.5:3b")
+
+    class TrackingCloudProvider:
+        name = "openai"
+        model = "gpt-4o-mini"
+
+        def __init__(self):
+            self.calls = []
+
+        async def is_available(self):
+            return True
+
+        async def generate(self, messages):
+            self.calls.append(messages)
+            raise AssertionError("Wake-word transcripts must stay local-only")
+
+    class ScriptedMic:
+        def __init__(self):
+            self.active_streams = 0
+            self.max_concurrent_streams = 0
+            self.utterance_calls = 0
+
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("Auto-endpointed record_utterance should be used")
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2, vad_threshold=0.5):
+            self.active_streams += 1
+            self.max_concurrent_streams = max(
+                self.max_concurrent_streams, self.active_streams
+            )
+            try:
+                assert silence_seconds == 1.2
+                assert vad_threshold == 0.5
+                self.utterance_calls += 1
+                return np.ones(1600, dtype=np.float32)
+            finally:
+                self.active_streams -= 1
+
+    class ScriptedWakeDetector:
+        def __init__(self, mic):
+            self.mic = mic
+            self.calls = 0
+            self.second_standby_entered = threading.Event()
+
+        def wait_for_wake_word(self, stop_event):
+            self.mic.active_streams += 1
+            self.mic.max_concurrent_streams = max(
+                self.mic.max_concurrent_streams, self.mic.active_streams
+            )
+            try:
+                self.calls += 1
+                if self.calls == 1:
+                    return True
+                self.second_standby_entered.set()
+                stop_event.wait(3)
+                return False
+            finally:
+                self.mic.active_streams -= 1
+
+    class DummyVad:
+        def speech_probability(self, frame):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    class ScriptedPlayback:
+        def __init__(self):
+            self.spoken_samples = 0
+            self.done = threading.Event()
+
+        def play(self, audio, sample_rate):
+            self.spoken_samples += audio.size
+            self.done.set()
+
+        def stop(self):
+            pass
+
+    mic = ScriptedMic()
+    wake_detector = ScriptedWakeDetector(mic)
+    playback = ScriptedPlayback()
+    states = []
+    wake_hits = []
+    transcripts = []
+
+    worker = VoiceWorker(
+        mic,
+        MockTranscriber(),
+        MockSynthesizer(),
+        playback,
+        wake_detector=wake_detector,
+        vad=DummyVad(),
+        wake_word_enabled=True,
+    )
+    worker.state_changed.connect(states.append)
+    worker.wake_word_detected.connect(lambda: wake_hits.append(True))
+    worker.transcription_ready.connect(transcripts.append)
+    worker.start()
+    _wait_worker_ready(qtbot, worker)
+
+    qtbot.waitUntil(lambda: bool(wake_hits) and bool(transcripts), timeout=3000)
+
+    transcript = transcripts[0]
+    assert transcript == "recognized locally"
+    # Wake monitoring stays paused after transcription until TTS/turn completes.
+    assert not wake_detector.second_standby_entered.is_set()
+
+    # Route transcript locally using the existing AIRouter with cloud disabled.
+    settings = Settings()
+    local_provider = TrackingLocalProvider()
+    cloud_provider = TrackingCloudProvider()
+    conversation = ConversationManager(
+        AIRouter(settings, local_provider, cloud_provider),
+        settings,
+    )
+    ai_response = asyncio.run(
+        conversation.send(
+            transcript,
+            preference=RoutingPreference.LOCAL,
+            allow_cloud=False,
+        )
+    )
+    assert ai_response.success
+    assert local_provider.calls and not cloud_provider.calls
+
+    assert worker.speak(ai_response.text)
+    qtbot.waitUntil(playback.done.is_set, timeout=3000)
+    qtbot.waitUntil(wake_detector.second_standby_entered.is_set, timeout=3000)
+
+    assert mic.utterance_calls == 1
+    assert mic.max_concurrent_streams == 1
+    assert "standby" in states
+    assert "listening" in states
+    assert "processing" in states
+    assert "speaking" in states
+    assert worker.shutdown()
+
+
+def test_voice_worker_wake_word_cancellations_across_lifecycle(qtbot):
+    class ControllableWakeDetector:
+        def __init__(self):
+            self.calls = 0
+            self.started = threading.Event()
+            self.stopped = threading.Event()
+            self.trigger = threading.Event()
+
+        def wait_for_wake_word(self, stop_event):
+            self.calls += 1
+            self.started.set()
+            while not stop_event.is_set():
+                if self.trigger.wait(0.02):
+                    self.trigger.clear()
+                    return True
+            self.stopped.set()
+            return False
+
+    class DummyVad:
+        def speech_probability(self, frame):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    class ControllableUtteranceMic:
+        def __init__(self):
+            self.started = threading.Event()
+            self.stopped = threading.Event()
+
+        def record_until_stopped(self, stop_event):
+            return np.ones(1600, dtype=np.float32)
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2, vad_threshold=0.5):
+            self.started.set()
+            stop_event.wait(3)
+            self.stopped.set()
+            return np.empty(0, dtype=np.float32)
+
+    # 1. Cancel during wake monitoring (disable toggle -> idle).
+    wake = ControllableWakeDetector()
+    mic = ControllableUtteranceMic()
+    playback = BlockingPlayback()
+    worker = VoiceWorker(
+        mic,
+        MockTranscriber(),
+        MockSynthesizer(),
+        playback,
+        wake_detector=wake,
+        vad=DummyVad(),
+        wake_word_enabled=True,
+    )
+    worker.start()
+    _wait_worker_ready(qtbot, worker)
+    qtbot.waitUntil(wake.started.is_set, timeout=3000)
+
+    assert worker.set_wake_word_enabled(False)
+    qtbot.waitUntil(wake.stopped.is_set, timeout=3000)
+    qtbot.waitUntil(lambda: worker._wake_task is None, timeout=3000)
+
+    # 2. Re-enable, trigger wake word, then cancel during command capture.
+    calls_before_reenable = wake.calls
+    wake.stopped.clear()
+    assert worker.set_wake_word_enabled(True)
+    qtbot.waitUntil(lambda: wake.calls > calls_before_reenable, timeout=3000)
+    calls_before_trigger = wake.calls
+    wake.trigger.set()
+    qtbot.waitUntil(mic.started.is_set, timeout=3000)
+    assert worker.stop_listening()
+    qtbot.waitUntil(mic.stopped.is_set, timeout=3000)
+
+    # Empty cancelled capture returns to standby automatically.
+    qtbot.waitUntil(lambda: wake.calls > calls_before_trigger, timeout=3000)
+
+    # 3. Cancel during TTS via stop_speaking returns to standby automatically.
+    calls_before_speak = wake.calls
+    assert worker.speak("Speak response")
+    qtbot.waitUntil(playback.started.is_set, timeout=3000)
+    assert worker.stop_speaking()
+    qtbot.waitUntil(playback.stopped.is_set, timeout=3000)
+    qtbot.waitUntil(lambda: wake.calls > calls_before_speak, timeout=3000)
+
+    assert worker.shutdown()
+    assert wake.stopped.is_set()
+
+
+def test_voice_worker_prevents_overlapping_streams_and_handles_wake_errors(qtbot):
+    class BlockingWakeDetector:
+        def __init__(self, mic, *, error=None):
+            self.mic = mic
+            self.error = error
+            self.started = threading.Event()
+            self.calls = 0
+
+        def wait_for_wake_word(self, stop_event):
+            self.calls += 1
+            self.mic.active_streams += 1
+            self.mic.max_concurrent = max(
+                self.mic.max_concurrent, self.mic.active_streams
+            )
+            try:
+                self.started.set()
+                if self.error is not None:
+                    raise self.error
+                stop_event.wait(3)
+                return False
+            finally:
+                self.mic.active_streams -= 1
+
+    class SharedTrackingMic:
+        def __init__(self):
+            self.active_streams = 0
+            self.max_concurrent = 0
+            self.started = threading.Event()
+
+        def record_until_stopped(self, stop_event):
+            self.active_streams += 1
+            self.max_concurrent = max(self.max_concurrent, self.active_streams)
+            try:
+                self.started.set()
+                stop_event.wait(3)
+                return np.ones(1600, dtype=np.float32)
+            finally:
+                self.active_streams -= 1
+
+    # Rapid enable calls must not create duplicate wake tasks; manual start_listening
+    # must close wake monitoring before opening capture.
+    mic = SharedTrackingMic()
+    wake = BlockingWakeDetector(mic)
+    worker = VoiceWorker(
+        mic,
+        MockTranscriber(),
+        MockSynthesizer(),
+        BlockingPlayback(),
+        wake_detector=wake,
+        wake_word_enabled=True,
+    )
+    worker.start()
+    _wait_worker_ready(qtbot, worker)
+    qtbot.waitUntil(wake.started.is_set, timeout=3000)
+    assert worker.set_wake_word_enabled(True)
+    assert worker.start_listening()
+    assert worker.start_listening()
+    qtbot.waitUntil(mic.started.is_set, timeout=3000)
+    assert worker.stop_listening()
+    qtbot.waitUntil(lambda: worker._record_task is None, timeout=3000)
+    assert mic.max_concurrent == 1
+    assert wake.calls >= 1
+    assert worker.shutdown()
+
+    # Wake-word error emits voice_error and disables wake monitoring cleanly without looping.
+    err_mic = SharedTrackingMic()
+    err_wake = BlockingWakeDetector(
+        err_mic, error=MicrophoneUnavailableError("Microphone unavailable.")
+    )
+    err_worker = VoiceWorker(
+        err_mic,
+        MockTranscriber(),
+        MockSynthesizer(),
+        BlockingPlayback(),
+        wake_detector=err_wake,
+        wake_word_enabled=True,
+    )
+    err_worker.start()
+    with qtbot.waitSignal(err_worker.voice_error, timeout=3000) as blocker:
+        pass
+    assert blocker.args == ["Microphone unavailable."]
+    qtbot.waitUntil(lambda: not err_worker._wake_word_enabled, timeout=3000)
+    assert err_wake.calls == 1
+    assert err_worker.shutdown()
+
+
+def test_voice_worker_resumes_standby_on_transcription_error_or_resume_call(qtbot):
+    class OneShotWakeDetector:
+        def __init__(self):
+            self.calls = 0
+            self.resumed = threading.Event()
+
+        def wait_for_wake_word(self, stop_event):
+            self.calls += 1
+            if self.calls == 1:
+                return True
+            self.resumed.set()
+            stop_event.wait(3)
+            return False
+
+    class SimpleMic:
+        def record_until_stopped(self, stop_event):
+            return np.ones(1600, dtype=np.float32)
+
+    wake = OneShotWakeDetector()
+    worker = VoiceWorker(
+        SimpleMic(),
+        MockTranscriber(error=TranscriptionError("Transcription failed.")),
+        MockSynthesizer(),
+        BlockingPlayback(),
+        wake_detector=wake,
+        wake_word_enabled=True,
+    )
+    worker.start()
+    with qtbot.waitSignal(worker.voice_error, timeout=3000) as blocker:
+        pass
+    assert blocker.args == ["Transcription failed."]
+    qtbot.waitUntil(wake.resumed.is_set, timeout=3000)
+    assert worker.shutdown()
+
+    # When transcription succeeds but AI fails/is muted, resume_wake_word returns to standby.
+    wake2 = OneShotWakeDetector()
+    worker2 = VoiceWorker(
+        SimpleMic(),
+        MockTranscriber(),
+        MockSynthesizer(),
+        BlockingPlayback(),
+        wake_detector=wake2,
+        wake_word_enabled=True,
+    )
+    worker2.start()
+    with qtbot.waitSignal(worker2.transcription_ready, timeout=3000):
+        pass
+    assert not wake2.resumed.is_set()
+    assert worker2.resume_wake_word()
+    qtbot.waitUntil(wake2.resumed.is_set, timeout=3000)
+    assert worker2.shutdown()
+
+
+def test_rolling_audio_buffer_enforces_capacity_and_zeroes_on_clear():
+    buf = RollingAudioBuffer(max_seconds=2.5, sample_rate=16000)
+    assert buf.capacity == 40000
+    assert buf.size == 0
+
+    small_buf = RollingAudioBuffer(max_seconds=0.5, sample_rate=10)
+    assert small_buf.capacity == 5
+    small_buf.append(np.array([1, 2, 3], dtype=np.float32))
+    assert np.allclose(small_buf.snapshot(), [1, 2, 3])
+    small_buf.append(np.array([4, 5, 6, 7], dtype=np.float32))
+    assert small_buf.size == 5
+    assert small_buf.duration_seconds == 0.5
+    assert np.allclose(small_buf.snapshot(), [3, 4, 5, 6, 7])
+
+    small_buf.append(np.array([10, 11, 12, 13, 14, 15], dtype=np.float32))
+    assert np.allclose(small_buf.snapshot(), [11, 12, 13, 14, 15])
+
+    small_buf.clear()
+    assert small_buf.size == 0
+    assert small_buf.snapshot().size == 0
+    assert np.allclose(small_buf._buffer, 0.0)
+
+
+def test_silero_vad_detector_streams_frames_propagates_state_and_resets(monkeypatch):
+    seen_calls = []
+
+    class FakeSession:
+        def run(self, output_names, feeds):
+            del output_names
+            seen_calls.append(
+                (
+                    feeds["input"].copy(),
+                    feeds["h"].copy(),
+                    feeds["c"].copy(),
+                )
+            )
+            prob = float(np.mean(np.abs(feeds["input"][:, VAD_CONTEXT_SAMPLES:])))
+            return (
+                np.array([prob], dtype=np.float32),
+                np.ones((1, 1, 128), dtype=np.float32),
+                np.full((1, 1, 128), 2.0, dtype=np.float32),
+            )
+
+    load_calls = 0
+
+    def fake_get_vad_model():
+        nonlocal load_calls
+        load_calls += 1
+        return type("FakeModel", (), {"session": FakeSession()})()
+
+    monkeypatch.setattr(vad, "get_vad_model", fake_get_vad_model)
+    detector = SileroVadDetector()
+
+    # Empty frame returns 0 without loading model.
+    assert detector.speech_probability(np.empty(0, dtype=np.float32)) == 0.0
+    assert load_calls == 0
+
+    first = np.full(VAD_FRAME_SAMPLES, 0.4, dtype=np.float32)
+    second = np.full(VAD_FRAME_SAMPLES, 0.8, dtype=np.float32)
+    assert detector.speech_probability(first) == pytest.approx(0.4)
+    assert detector.speech_probability(second) == pytest.approx(0.8)
+    assert load_calls == 1
+
+    # Second call received context from first frame and updated hidden states.
+    assert seen_calls[1][0].shape == (1, VAD_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES)
+    assert np.allclose(seen_calls[1][0][0, :VAD_CONTEXT_SAMPLES], 0.4)
+    assert np.allclose(seen_calls[1][1], 1.0)
+    assert np.allclose(seen_calls[1][2], 2.0)
+
+    # Multi-frame and short frames are handled cleanly, clamped to [0, 1].
+    multi = np.full(VAD_FRAME_SAMPLES + 100, 1.5, dtype=np.float32)
+    assert detector.speech_probability(multi) == 1.0
+
+    detector.reset()
+    detector.speech_probability(np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32))
+    assert np.allclose(seen_calls[-1][0], 0.0)
+    assert np.allclose(seen_calls[-1][1], 0.0)
+    assert np.allclose(seen_calls[-1][2], 0.0)
+
+
+def test_silero_vad_detector_wraps_load_and_inference_errors(monkeypatch, caplog):
+    monkeypatch.setattr(
+        vad,
+        "get_vad_model",
+        lambda: (_ for _ in ()).throw(RuntimeError("missing onnx")),
+    )
+    with caplog.at_level("ERROR", logger="caraxes.speech.vad"):
+        with pytest.raises(SpeechModelUnavailableError, match="voice activity detection"):
+            SileroVadDetector().speech_probability(
+                np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32)
+            )
+    assert "RuntimeError" in caplog.text
+
+
+def test_bundled_silero_vad_scores_silence_low():
+    detector = SileroVadDetector()
+    prob = detector.speech_probability(np.zeros(VAD_FRAME_SAMPLES, dtype=np.float32))
+    assert 0.0 <= prob < 0.5
+    detector.reset()
+
+
+class _StreamingMockInputStream:
+    def __init__(self, *, chunks, callback, stop_event=None, stop_after_chunks=False, **kwargs):
+        self.chunks = chunks
+        self.callback = callback
+        self.stop_event = stop_event
+        self.stop_after_chunks = stop_after_chunks
+        self.kwargs = kwargs
+        self.closed = False
+        self._thread = None
+
+    def __enter__(self):
+        def feed():
+            for chunk in self.chunks:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    break
+                self.callback(chunk.reshape(-1, 1), len(chunk), None, None)
+            if self.stop_after_chunks and self.stop_event is not None:
+                self.stop_event.set()
+
+        self._thread = threading.Thread(target=feed, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args):
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+        self.closed = True
+        return False
+
+
+def test_microphone_stream_audio_streams_16khz_mono_and_closes_stream(monkeypatch):
+    stop_event = threading.Event()
+    chunks = [np.full(512, 0.25, dtype=np.float32) for _ in range(3)]
+    created_streams = []
+
+    def make_stream(**kwargs):
+        stream = _StreamingMockInputStream(
+            chunks=chunks,
+            stop_event=stop_event,
+            **kwargs,
+        )
+        created_streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(sd, "InputStream", make_stream)
+    received = []
+
+    def on_chunk(chunk):
+        received.append(chunk)
+        if len(received) == 3:
+            stop_event.set()
+
+    SoundDeviceMicrophone().stream_audio(stop_event, on_chunk)
+
+    assert len(received) == 3
+    assert all(c.dtype == np.float32 and c.shape == (512,) for c in received)
+    assert created_streams[0].kwargs["samplerate"] == 16000
+    assert created_streams[0].kwargs["channels"] == 1
+    assert created_streams[0].kwargs["blocksize"] == 512
+    assert created_streams[0].closed
+
+
+def test_microphone_record_utterance_stops_after_trailing_silence(monkeypatch):
+    # 5 silent pre-roll frames, 4 speech frames (value 0.9), 45 trailing silent frames (>1.2s at 32ms/frame)
+    silence = np.zeros(512, dtype=np.float32)
+    speech = np.full(512, 0.9, dtype=np.float32)
+    chunks = [silence] * 5 + [speech] * 4 + [silence] * 45
+    created_streams = []
+
+    class FakeVad:
+        def __init__(self):
+            self.reset_calls = 0
+
+        def speech_probability(self, frame):
+            return 0.9 if float(np.mean(np.abs(frame))) > 0.5 else 0.05
+
+        def reset(self):
+            self.reset_calls += 1
+
+    def make_stream(**kwargs):
+        stream = _StreamingMockInputStream(chunks=chunks, **kwargs)
+        created_streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(sd, "InputStream", make_stream)
+    fake_vad = FakeVad()
+    stop_event = threading.Event()
+
+    audio = SoundDeviceMicrophone().record_utterance(
+        stop_event,
+        vad=fake_vad,
+        silence_seconds=1.2,
+        vad_threshold=0.5,
+        pre_roll_seconds=0.1,
+    )
+
+    # Pre-roll (~3 frames at 0.1s=1600 samples) + 4 speech frames + 38 silent frames (1.2s = 19200 samples -> 38*512=19456)
+    assert audio.dtype == np.float32
+    assert audio.size == 1600 + (4 + 38) * 512
+    assert fake_vad.reset_calls == 2
+    assert created_streams[0].closed
+
+
+def test_microphone_record_utterance_returns_empty_on_initial_silence_and_errors_on_failure(monkeypatch):
+    silence = np.zeros(512, dtype=np.float32)
+    chunks = [silence] * 10
+
+    class SilentVad:
+        def speech_probability(self, frame):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(
+        sd,
+        "InputStream",
+        lambda **kwargs: _StreamingMockInputStream(chunks=chunks, **kwargs),
+    )
+    empty_audio = SoundDeviceMicrophone().record_utterance(
+        threading.Event(),
+        vad=SilentVad(),
+        initial_speech_timeout_seconds=0.25,
+    )
+    assert empty_audio.size == 0
+
+    def broken_stream(**kwargs):
+        raise sd.PortAudioError("device unavailable")
+
+    monkeypatch.setattr(sd, "InputStream", broken_stream)
+    with pytest.raises(MicrophoneUnavailableError, match="Windows microphone privacy"):
+        SoundDeviceMicrophone().record_utterance(threading.Event(), vad=SilentVad())
+
+    monkeypatch.setattr(
+        sd,
+        "InputStream",
+        lambda **kwargs: _StreamingMockInputStream(
+            chunks=[],
+            stop_event=threading.Event(),
+            stop_after_chunks=False,
+            **kwargs,
+        ),
+    )
+    # Without stop_event and with no chunks (hit deadline), raises MicrophoneUnavailableError.
+    with pytest.raises(MicrophoneUnavailableError, match="No microphone audio"):
+        SoundDeviceMicrophone(max_duration_seconds=0.05).record_utterance(
+            threading.Event(),
+            vad=SilentVad(),
+        )
+
+
+def test_faster_whisper_transcribe_phrase_uses_initial_prompt_and_allows_empty(
+    tmp_path, monkeypatch
+):
+    model_path = tmp_path / "whisper-base"
+    model_path.mkdir()
+    calls = []
+
+    class MockWhisperModel:
+        def __init__(self, path, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            calls.append((audio.size, kwargs))
+            return iter([]), object()
+
+    monkeypatch.setattr(transcriber, "WhisperModel", MockWhisperModel)
+    service = FasterWhisperTranscriber(Settings(whisper_model_path=model_path))
+    result = service.transcribe_phrase(
+        np.ones(1600, dtype=np.float32),
+        initial_prompt="CARAXES",
+    )
+
+    assert result == ""
+    assert calls[0][1] == {
+        "beam_size": 1,
+        "vad_filter": False,
+        "without_timestamps": True,
+        "initial_prompt": "CARAXES",
+    }
+
+
+@pytest.mark.parametrize(
+    ("transcript", "expected"),
+    [
+        ("Hey CARAXES", True),
+        ("Hey, Caraxes!", True),
+        ("Hey Caraxis, open notes", True),
+        ("hey karaxes", True),
+        ("Hey Coraxes", True),
+        ("Hey car axes", True),
+        ("Hey car axis", True),
+        ("Caraxes", False),
+        ("Tell me about Caraxes", False),
+        ("Hey Alexa", False),
+        ("Hey car access", False),
+        ("Hey Caracas", False),
+        ("What time is it?", False),
+        ("", False),
+    ],
+)
+def test_matches_wake_phrase_and_rejects_false_positives(transcript, expected):
+    assert matches_wake_phrase(transcript, "Hey CARAXES") is expected
+
+
+def test_matches_custom_wake_phrase():
+    assert matches_wake_phrase("Okay assistant start now", "Okay Assistant")
+    assert not matches_wake_phrase("Okay computer", "Okay Assistant")
+
+
+def test_wake_word_detector_gates_whisper_on_vad_and_detects_phrase():
+    silence = np.zeros(512, dtype=np.float32)
+    speech = np.full(512, 0.8, dtype=np.float32)
+    chunks = [silence] * 10 + [speech] * 5 + [silence] * 8 + [speech] * 5 + [silence] * 10
+
+    class FakeStreamingMic:
+        def __init__(self):
+            self.stream_calls = 0
+
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("not used")
+
+        def stream_audio(self, stop_event, on_chunk, *, block_size=512):
+            self.stream_calls += 1
+            assert block_size == 512
+            for chunk in chunks:
+                if stop_event.is_set():
+                    break
+                if on_chunk(chunk) is False:
+                    break
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2):
+            raise AssertionError("not used")
+
+    class FakeVad:
+        def __init__(self):
+            self.reset_calls = 0
+
+        def speech_probability(self, frame):
+            return 0.9 if float(np.mean(np.abs(frame))) > 0.5 else 0.05
+
+        def reset(self):
+            self.reset_calls += 1
+
+    class FakeTranscriber:
+        def __init__(self):
+            self.calls = []
+            self._responses = iter(["unrelated chatter", "Hey Caraxis!"])
+
+        def transcribe(self, audio):
+            raise AssertionError("transcribe_phrase should be preferred")
+
+        def transcribe_phrase(self, audio, *, initial_prompt=None):
+            self.calls.append((audio.size, initial_prompt))
+            assert audio.size <= int(2.5 * 16000)
+            return next(self._responses)
+
+    mic = FakeStreamingMic()
+    fake_vad = FakeVad()
+    fake_transcriber = FakeTranscriber()
+    detector = VadWhisperWakeWordDetector(
+        mic,
+        fake_vad,
+        fake_transcriber,
+        phrase="Hey CARAXES",
+        buffer_seconds=2.5,
+        vad_threshold=0.5,
+    )
+
+    assert detector.wait_for_wake_word(threading.Event()) is True
+    assert mic.stream_calls == 1
+    assert len(fake_transcriber.calls) == 2
+    assert fake_transcriber.calls[0][1] == "CARAXES"
+    assert fake_vad.reset_calls == 2
+
+
+def test_wake_word_detector_skips_whisper_on_silence_and_short_clicks():
+    silence = np.zeros(512, dtype=np.float32)
+    click = np.full(512, 0.9, dtype=np.float32)
+    # 1-frame click followed by silence, then pure silence -> Whisper must never run.
+    chunks = [silence] * 5 + [click] + [silence] * 12
+
+    class FakeStreamingMic:
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("not used")
+
+        def stream_audio(self, stop_event, on_chunk, *, block_size=512):
+            for chunk in chunks:
+                if on_chunk(chunk) is False:
+                    break
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2):
+            raise AssertionError("not used")
+
+    class FakeVad:
+        def speech_probability(self, frame):
+            return 0.9 if float(np.mean(np.abs(frame))) > 0.5 else 0.05
+
+        def reset(self):
+            pass
+
+    class NeverCalledTranscriber:
+        def transcribe(self, audio):
+            raise AssertionError("Whisper must not run on silence or 1-frame clicks")
+
+    detector = VadWhisperWakeWordDetector(
+        FakeStreamingMic(),
+        FakeVad(),
+        NeverCalledTranscriber(),
+    )
+    assert detector.wait_for_wake_word(threading.Event()) is False
+
+
+def test_wake_word_detector_respects_stop_event_and_clears_buffer(monkeypatch):
+    speech = np.full(512, 0.8, dtype=np.float32)
+    stop_event = threading.Event()
+    created_buffers = []
+    real_buffer = RollingAudioBuffer
+
+    def tracking_buffer(**kwargs):
+        buf = real_buffer(**kwargs)
+        created_buffers.append(buf)
+        return buf
+
+    monkeypatch.setattr("caraxes.speech.wake_word.RollingAudioBuffer", tracking_buffer)
+
+    class CancellingMic:
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("not used")
+
+        def stream_audio(self, stop, on_chunk, *, block_size=512):
+            on_chunk(speech)
+            on_chunk(speech)
+            stop.set()
+            on_chunk(speech)
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2):
+            raise AssertionError("not used")
+
+    class FakeVad:
+        def speech_probability(self, frame):
+            return 0.9
+
+        def reset(self):
+            pass
+
+    class DummyTranscriber:
+        def transcribe(self, audio):
+            return ""
+
+    detector = VadWhisperWakeWordDetector(
+        CancellingMic(),
+        FakeVad(),
+        DummyTranscriber(),
+    )
+    assert detector.wait_for_wake_word(stop_event) is False
+    assert created_buffers[0].size == 0
+    assert np.allclose(created_buffers[0]._buffer, 0.0)
+
+
+def test_wake_word_detector_propagates_mic_and_wraps_unexpected_errors():
+    class BrokenMic:
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("not used")
+
+        def stream_audio(self, stop_event, on_chunk, *, block_size=512):
+            raise MicrophoneUnavailableError("mic blocked")
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2):
+            raise AssertionError("not used")
+
+    class BrokenRuntimeMic:
+        def record_until_stopped(self, stop_event):
+            raise AssertionError("not used")
+
+        def stream_audio(self, stop_event, on_chunk, *, block_size=512):
+            raise RuntimeError("unexpected stream error")
+
+        def record_utterance(self, stop_event, *, vad, silence_seconds=1.2):
+            raise AssertionError("not used")
+
+    class DummyVad:
+        def speech_probability(self, frame):
+            return 0.0
+
+        def reset(self):
+            pass
+
+    class DummyTranscriber:
+        def transcribe(self, audio):
+            return ""
+
+    with pytest.raises(MicrophoneUnavailableError):
+        VadWhisperWakeWordDetector(
+            BrokenMic(), DummyVad(), DummyTranscriber()
+        ).wait_for_wake_word(threading.Event())
+
+    from caraxes.speech.errors import WakeWordError
+
+    with pytest.raises(WakeWordError, match="Local wake-word detection failed"):
+        VadWhisperWakeWordDetector(
+            BrokenRuntimeMic(), DummyVad(), DummyTranscriber()
+        ).wait_for_wake_word(threading.Event())

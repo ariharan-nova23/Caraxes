@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
@@ -30,7 +31,11 @@ from caraxes.speech.microphone import SoundDeviceMicrophone
 from caraxes.speech.piper import SoundDevicePlayback
 from caraxes.speech.transcriber import FasterWhisperTranscriber
 from caraxes.speech.tts import create_synthesizer
+from caraxes.speech.vad import SileroVadDetector
+from caraxes.speech.wake_word import VadWhisperWakeWordDetector
 from caraxes.speech.worker import VoiceWorker
+
+logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
@@ -53,17 +58,48 @@ class MainWindow(QMainWindow):
             cloud_provider,
             self,
         )
-        self._voice_worker = voice_worker or VoiceWorker(
-            SoundDeviceMicrophone(
+        self._wake_initialization_error: str | None = None
+        if voice_worker is None:
+            microphone = SoundDeviceMicrophone(
                 max_duration_seconds=settings.max_recording_seconds,
-            ),
-            FasterWhisperTranscriber(settings),
-            create_synthesizer(settings),
-            SoundDevicePlayback(),
-            self,
-        )
+            )
+            transcriber = FasterWhisperTranscriber(settings)
+            vad: SileroVadDetector | None = None
+            try:
+                vad = SileroVadDetector()
+                wake_detector = VadWhisperWakeWordDetector(
+                    microphone,
+                    vad,
+                    transcriber,
+                    phrase=settings.wake_word_phrase,
+                    buffer_seconds=settings.wake_word_buffer_seconds,
+                    vad_threshold=settings.vad_threshold,
+                )
+            except Exception:
+                logger.exception("Could not initialize local wake-word detection.")
+                wake_detector = None
+                self._wake_initialization_error = (
+                    "Wake-word detection is unavailable. Check the local voice setup."
+                )
+            self._voice_worker = VoiceWorker(
+                microphone,
+                transcriber,
+                create_synthesizer(settings),
+                SoundDevicePlayback(),
+                self,
+                wake_detector=wake_detector,
+                vad=vad if wake_detector is not None else None,
+                wake_word_enabled=settings.wake_word_enabled and wake_detector is not None,
+                vad_threshold=settings.vad_threshold,
+                vad_silence_seconds=settings.vad_silence_seconds,
+            )
+        else:
+            self._voice_worker = voice_worker
         self._muted = False
         self._voice_state = "idle"
+        self._voice_error_active = False
+        self._voice_request_active = False
+        self._wake_word_available = self._voice_worker.wake_word_available
         self._thinking_message: QFrame | None = None
         self._status_labels: dict[str, QLabel] = {}
         self._state_reset_timer = QTimer(self)
@@ -87,6 +123,12 @@ class MainWindow(QMainWindow):
         self._voice_worker.transcription_ready.connect(self._on_transcription)
         self._voice_worker.voice_error.connect(self._on_voice_error)
         self._voice_worker.ready.connect(self._voice_worker_ready)
+        if self._wake_initialization_error is not None:
+            self.voice_notice.setText(self._wake_initialization_error)
+        elif not self._wake_word_available:
+            self._wake_initialization_error = (
+                "Wake-word detection is unavailable in this voice worker."
+            )
         self._worker.start()
         self._voice_worker.start()
 
@@ -429,6 +471,7 @@ class MainWindow(QMainWindow):
         )
         description.setObjectName("bodyText")
         layout.addWidget(description)
+        layout.addWidget(self._build_wake_word_row())
         layout.addWidget(
             self._settings_row(
                 "Automatic routing",
@@ -465,6 +508,45 @@ class MainWindow(QMainWindow):
         )
         layout.addStretch(1)
         return page
+
+    def _build_wake_word_row(self) -> QFrame:
+        row = QFrame()
+        row.setObjectName("panelCard")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(19, 15, 19, 15)
+        text = QVBoxLayout()
+        title = QLabel("Wake word")
+        title.setObjectName("cardValue")
+        subtitle = QLabel(
+            f'Listen locally for "{self.settings.wake_word_phrase}" to start a voice command. '
+            "Audio stays in memory and is never sent to a cloud service or saved."
+        )
+        subtitle.setObjectName("mutedText")
+        subtitle.setWordWrap(True)
+        text.addWidget(title)
+        text.addWidget(subtitle)
+        row_layout.addLayout(text, 1)
+
+        controls = QVBoxLayout()
+        self.wake_word_status = QLabel("Disabled")
+        self.wake_word_status.setObjectName("brandCaption")
+        self.wake_word_status.setAccessibleName("Wake word status")
+        self.wake_word_status.setAlignment(Qt.AlignmentFlag.AlignRight)
+        controls.addWidget(self.wake_word_status)
+        self.wake_word_toggle = QPushButton("Wake word: OFF")
+        self.wake_word_toggle.setObjectName("utilityButton")
+        self.wake_word_toggle.setCheckable(True)
+        self.wake_word_toggle.setChecked(self._voice_worker.wake_word_enabled)
+        self.wake_word_toggle.setEnabled(self._wake_word_available)
+        self.wake_word_toggle.setAccessibleName("Wake word listening toggle")
+        self.wake_word_toggle.setToolTip(
+            "Enable or disable local wake-word monitoring."
+        )
+        self.wake_word_toggle.toggled.connect(self._toggle_wake_word)
+        controls.addWidget(self.wake_word_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        row_layout.addLayout(controls)
+        self._update_wake_word_status()
+        return row
 
     def _settings_row(
         self,
@@ -556,6 +638,7 @@ class MainWindow(QMainWindow):
 
     def _on_response(self, response: AIResponse) -> None:
         self._remove_thinking_message()
+        self._voice_request_active = False
         if response.success:
             provider = (response.provider or "AI").upper()
             source = f"{provider}  ·  {response.model or 'Configured model'}"
@@ -565,7 +648,10 @@ class MainWindow(QMainWindow):
             )
             self._set_assistant_state("RESPONDING")
             if not self._muted:
-                self._voice_worker.speak(response.text)
+                if not self._voice_worker.speak(response.text):
+                    self._voice_worker.resume_wake_word()
+            else:
+                self._voice_worker.resume_wake_word()
         else:
             if response.provider:
                 self._status_labels["active"].setText(
@@ -577,13 +663,16 @@ class MainWindow(QMainWindow):
                 "error",
             )
             self._set_assistant_state("ERROR")
+            self._voice_worker.resume_wake_word()
         self._scroll_to_bottom()
         self._state_reset_timer.start(1800)
 
     def _on_request_failed(self, message: str) -> None:
         self._remove_thinking_message()
+        self._voice_request_active = False
         self._append_message("NOTICE", message, "error")
         self._set_assistant_state("ERROR")
+        self._voice_worker.resume_wake_word()
         self._scroll_to_bottom()
         self._state_reset_timer.start(2500)
 
@@ -660,8 +749,46 @@ class MainWindow(QMainWindow):
         self._worker.refresh_status()
 
     def _voice_worker_ready(self) -> None:
+        self._wake_word_available = self._voice_worker.wake_word_available
+        self.wake_word_toggle.setEnabled(self._wake_word_available)
+        self.wake_word_toggle.setChecked(self._voice_worker.wake_word_enabled)
         self.mic_button.setEnabled(True)
-        self._on_voice_state("idle")
+        if self._wake_initialization_error is not None:
+            self._on_voice_error(self._wake_initialization_error)
+        else:
+            self._on_voice_state("idle")
+
+    def _toggle_wake_word(self, enabled: bool) -> None:
+        if not self._voice_worker.set_wake_word_enabled(enabled):
+            self.wake_word_toggle.blockSignals(True)
+            self.wake_word_toggle.setChecked(self._voice_worker.wake_word_enabled)
+            self.wake_word_toggle.blockSignals(False)
+            self._on_voice_error(
+                "Wake-word detection is unavailable. Check the local voice setup."
+            )
+            return
+        self.wake_word_toggle.setText(
+            "Wake word: ON" if enabled else "Wake word: OFF"
+        )
+        self._voice_error_active = False
+        self._on_voice_state("standby" if enabled else "idle")
+
+    def _update_wake_word_status(self) -> None:
+        if self._voice_error_active:
+            label = "Error / unavailable"
+        elif self._voice_state == "standby":
+            label = f'Standby – listening for "{self.settings.wake_word_phrase}"'
+        elif self._voice_state == "listening":
+            label = "Listening for command"
+        elif self._voice_state == "processing" or self._voice_request_active:
+            label = "Processing"
+        elif self._voice_state == "speaking":
+            label = "Speaking"
+        elif self.wake_word_toggle.isChecked() and not self._voice_request_active:
+            label = f'Standby – listening for "{self.settings.wake_word_phrase}"'
+        else:
+            label = "Disabled"
+        self.wake_word_status.setText(label)
 
     def _toggle_listening(self) -> None:
         self.voice_notice.clear()
@@ -683,17 +810,34 @@ class MainWindow(QMainWindow):
             self._voice_worker.stop_speaking()
 
     def _on_voice_state(self, state: str) -> None:
+        if state == "idle" and self._voice_error_active:
+            state = "error"
+        elif state == "idle" and self._voice_request_active:
+            state = "processing"
+        elif state == "idle" and self._voice_worker.wake_word_enabled:
+            state = "standby"
+        elif state not in {"idle", "error"}:
+            self._voice_error_active = False
         self._voice_state = state
         labels = {
-            "idle": "VOICE IDLE",
+            "idle": "DISABLED",
+            "standby": f'STANDBY  ·  LISTENING FOR "{self.settings.wake_word_phrase}"',
             "listening": "LISTENING  ·  SPEAK NOW",
             "processing": "PROCESSING  ·  TRANSCRIBING LOCALLY",
             "speaking": "SPEAKING  ·  OFFLINE VOICE",
+            "error": "ERROR / UNAVAILABLE",
         }
         self.voice_status_label.setText(
             f"{labels.get(state, 'VOICE ' + state.upper())}  ·  "
             f"{'MUTED' if self._muted else 'LOCAL AUDIO'}"
         )
+        self.wake_word_toggle.setText(
+            "Wake word: ON" if self._voice_worker.wake_word_enabled else "Wake word: OFF"
+        )
+        if state == "error" and not self._voice_worker.wake_word_enabled:
+            self.wake_word_toggle.blockSignals(True)
+            self.wake_word_toggle.setChecked(False)
+            self.wake_word_toggle.blockSignals(False)
         self.mic_button.setEnabled(state not in {"processing"})
         self.mic_button.setText(
             "■  Stop listening"
@@ -701,8 +845,11 @@ class MainWindow(QMainWindow):
             else ("◌  Transcribing…" if state == "processing" else "●  Start listening")
         )
         self.stop_speaking_button.setEnabled(state == "speaking" and not self._muted)
+        self._update_wake_word_status()
 
     def _on_transcription(self, text: str) -> None:
+        self._voice_request_active = True
+        self._on_voice_state("processing")
         self.chat_input.setText(text)
         self._show_page("chat")
         if not self._worker.send_message(
@@ -710,10 +857,13 @@ class MainWindow(QMainWindow):
             preference=RoutingPreference.LOCAL,
             allow_cloud=False,
         ):
+            self._voice_request_active = False
             self.voice_notice.setText(
                 "Speech recognized and left in the message box because Caraxes is busy."
             )
             self.chat_input.setFocus()
+            self._voice_worker.resume_wake_word()
+            self._update_wake_word_status()
             return
         self.chat_input.clear()
         self._append_message("YOU · VOICE", text, "user")
@@ -723,6 +873,7 @@ class MainWindow(QMainWindow):
         self._scroll_to_bottom()
 
     def _on_voice_error(self, message: str) -> None:
+        self._voice_error_active = True
         self.voice_notice.setText(message)
         self.voice_notice.setStyleSheet("color: #ff8296;")
         self._on_voice_state("error")

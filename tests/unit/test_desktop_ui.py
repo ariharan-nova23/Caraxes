@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 
 import numpy as np
@@ -7,6 +8,7 @@ from caraxes.ai.conversation import ConversationManager
 from caraxes.ai.messages import AIResponse, ProviderReply
 from caraxes.ai.routing import AIRouter
 from caraxes.config import Settings
+from caraxes.desktop import main_window as main_window_module
 from caraxes.desktop.main_window import MainWindow
 from caraxes.speech.worker import VoiceWorker
 
@@ -111,17 +113,16 @@ def _create_window(
     local=None,
     cloud=None,
     transcript="Recognized local speech",
+    settings=None,
+    voice_worker=None,
 ):
-    settings = Settings(openai_api_key=None)
+    settings = settings or Settings(openai_api_key=None)
     local = local or FakeProvider("ollama", "qwen-test")
     cloud = cloud or FakeProvider("openai", "gpt-test", available=False)
     conversation = conversation or FakeConversation()
     playback = FakePlayback()
-    voice = VoiceWorker(
-        FakeMicrophone(),
-        FakeTranscriber(transcript),
-        FakeSynthesizer(),
-        playback,
+    voice = voice_worker or VoiceWorker(
+        FakeMicrophone(), FakeTranscriber(transcript), FakeSynthesizer(), playback
     )
     window = MainWindow(settings, conversation, local, cloud, voice_worker=voice)
     qtbot.addWidget(window)
@@ -310,4 +311,194 @@ def test_mute_and_unmute_controls_stop_offline_playback(qtbot):
     window.mute_button.click()
     assert not window._muted
     assert window.mute_button.text().endswith("Mute")
+    window.close()
+
+
+def test_wake_word_toggle_updates_status_and_stops_monitoring(qtbot):
+    class ControllableWakeDetector:
+        def __init__(self):
+            self.calls = 0
+            self.started = threading.Event()
+            self.stopped_calls = 0
+            self.stopped = threading.Event()
+
+        def wait_for_wake_word(self, stop_event):
+            self.calls += 1
+            self.started.set()
+            while not stop_event.wait(0.01):
+                pass
+            self.stopped_calls += 1
+            self.stopped.set()
+            return False
+
+    detector = ControllableWakeDetector()
+    voice = VoiceWorker(
+        FakeMicrophone(),
+        FakeTranscriber(),
+        FakeSynthesizer(),
+        FakePlayback(),
+        wake_detector=detector,
+    )
+    window, _, _, _, _ = _create_window(qtbot, voice_worker=voice)
+    assert window.wake_word_status.text() == "Disabled"
+
+    window.wake_word_toggle.click()
+    qtbot.waitUntil(detector.started.is_set, timeout=3000)
+    qtbot.waitUntil(
+        lambda: window.wake_word_status.text()
+        == 'Standby – listening for "Hey CARAXES"',
+        timeout=3000,
+    )
+
+    window.wake_word_toggle.click()
+    qtbot.waitUntil(lambda: detector.stopped_calls == 1, timeout=3000)
+    qtbot.waitUntil(lambda: window.wake_word_status.text() == "Disabled")
+    assert not voice.wake_word_enabled
+    assert not window.wake_word_toggle.isChecked()
+    window.close()
+
+
+def test_wake_word_detector_receives_configured_local_services(monkeypatch, qtbot):
+    settings = Settings(
+        wake_word_enabled=True,
+        wake_word_phrase="Hey Caraxes",
+        wake_word_buffer_seconds=2.0,
+        vad_threshold=0.65,
+        vad_silence_seconds=1.5,
+    )
+    vad = object()
+    microphone = FakeMicrophone()
+    transcriber = FakeTranscriber()
+    class BlockingWake:
+        def __init__(self):
+            self.started = threading.Event()
+            self.stopped = threading.Event()
+
+        def wait_for_wake_word(self, stop_event):
+            self.started.set()
+            stop_event.wait(3)
+            self.stopped.set()
+            return False
+
+    wake = BlockingWake()
+    captured = {}
+    monkeypatch.setattr(main_window_module, "SoundDeviceMicrophone", lambda **kwargs: microphone)
+    monkeypatch.setattr(
+        main_window_module, "FasterWhisperTranscriber", lambda configured: transcriber
+    )
+    monkeypatch.setattr(main_window_module, "SileroVadDetector", lambda: vad)
+
+    def create_wake_detector(mic, detector_vad, local_transcriber, **kwargs):
+        captured.update(
+            microphone=mic,
+            vad=detector_vad,
+            transcriber=local_transcriber,
+            options=kwargs,
+        )
+        return wake
+
+    monkeypatch.setattr(
+        main_window_module,
+        "VadWhisperWakeWordDetector",
+        create_wake_detector,
+    )
+    monkeypatch.setattr(
+        main_window_module, "create_synthesizer", lambda configured: FakeSynthesizer()
+    )
+    monkeypatch.setattr(
+        main_window_module, "SoundDevicePlayback", lambda: FakePlayback()
+    )
+
+    local = FakeProvider("ollama", "qwen-test")
+    cloud = FakeProvider("openai", "gpt-test", available=False)
+    window = MainWindow(settings, FakeConversation(), local, cloud)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(wake.started.is_set, timeout=3000)
+
+    assert captured == {
+        "microphone": microphone,
+        "vad": vad,
+        "transcriber": transcriber,
+        "options": {
+            "phrase": "Hey Caraxes",
+            "buffer_seconds": 2.0,
+            "vad_threshold": 0.65,
+        },
+    }
+    assert window._voice_worker._vad is vad
+    assert window._voice_worker.wake_word_enabled
+    assert window.wake_word_toggle.isChecked()
+    assert window._voice_worker._vad_silence_seconds == 1.5
+    window.close()
+    assert wake.stopped.is_set()
+
+
+def test_wake_word_initialization_failure_is_visible_and_disables_toggle(
+    monkeypatch, qtbot
+):
+    def fail_initialization():
+        raise RuntimeError("local model initialization failed")
+
+    monkeypatch.setattr(
+        main_window_module, "SileroVadDetector", fail_initialization
+    )
+    window = MainWindow(
+        Settings(wake_word_enabled=True),
+        FakeConversation(),
+        FakeProvider("ollama", "qwen-test"),
+        FakeProvider("openai", "gpt-test", available=False),
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(lambda: window.mic_button.isEnabled())
+    qtbot.waitUntil(lambda: "unavailable" in window.wake_word_status.text().lower())
+
+    assert window.wake_word_status.text() == "Error / unavailable"
+    assert not window.wake_word_toggle.isEnabled()
+    assert not window.wake_word_toggle.isChecked()
+    assert "unavailable" in window.voice_notice.text().lower()
+    window.close()
+
+
+def test_ai_errors_and_muted_responses_resume_wake_monitoring(qtbot):
+    class TrackingVoiceWorker(VoiceWorker):
+        def __init__(self):
+            super().__init__(
+                FakeMicrophone(), FakeTranscriber(), FakeSynthesizer(), FakePlayback()
+            )
+            self.resume_calls = 0
+
+        def resume_wake_word(self):
+            self.resume_calls += 1
+            return True
+
+    voice = TrackingVoiceWorker()
+    window, _, _, _, _ = _create_window(qtbot, voice_worker=voice)
+    window._on_request_failed("AI request failed.")
+    assert voice.resume_calls == 1
+
+    window._on_response(
+        AIResponse(
+            text="No local provider.",
+            provider=None,
+            model=None,
+            routing_reason="unavailable",
+            success=False,
+            error="AI unavailable.",
+        )
+    )
+    assert voice.resume_calls == 2
+
+    window._muted = True
+    window._on_response(
+        AIResponse(
+            text="Muted response.",
+            provider="ollama",
+            model="test-model",
+            routing_reason="local",
+            success=True,
+        )
+    )
+    assert voice.resume_calls == 3
     window.close()

@@ -5,6 +5,7 @@ from caraxes.speech.errors import (
     SpeechModelUnavailableError,
     SpeechSynthesisError,
     TranscriptionError,
+    WakeWordError,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "SpeechModelUnavailableError",
     "SpeechSynthesisError",
     "TranscriptionError",
+    "WakeWordError",
 ]

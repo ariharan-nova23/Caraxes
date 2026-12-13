@@ -95,6 +95,18 @@ def _positive_integer(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _boolean_flag(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise InvalidConfigurationError(f"{name} must be true or false.")
+
+
 def _configured_path(
     env: Mapping[str, str],
     name: str,
@@ -125,6 +137,11 @@ class Settings:
     piper_voice_path: Path | None = None
     tts_backend: TTSBackend = TTSBackend.AUTO
     max_recording_seconds: int = 30
+    wake_word_enabled: bool = False
+    wake_word_phrase: str = "Hey CARAXES"
+    wake_word_buffer_seconds: float = 2.5
+    vad_threshold: float = 0.5
+    vad_silence_seconds: float = 1.2
 
     def __post_init__(self) -> None:
         if isinstance(self.routing_preference, str):
@@ -194,6 +211,33 @@ class Settings:
         if self.max_recording_seconds <= 0:
             raise InvalidConfigurationError(
                 "CARAXES_MAX_RECORDING_SECONDS must be positive."
+            )
+        if not isinstance(self.wake_word_enabled, bool):
+            raise InvalidConfigurationError("CARAXES_WAKE_WORD_ENABLED must be a boolean.")
+        normalized_phrase = self.wake_word_phrase.strip()
+        if not normalized_phrase:
+            raise InvalidConfigurationError("CARAXES_WAKE_WORD_PHRASE must not be empty.")
+        object.__setattr__(self, "wake_word_phrase", normalized_phrase)
+        if (
+            not math.isfinite(self.wake_word_buffer_seconds)
+            or not 0 < self.wake_word_buffer_seconds <= 2.5
+        ):
+            raise InvalidConfigurationError(
+                "CARAXES_WAKE_WORD_BUFFER_SECONDS must be > 0 and <= 2.5."
+            )
+        if (
+            not math.isfinite(self.vad_threshold)
+            or not 0.0 < self.vad_threshold < 1.0
+        ):
+            raise InvalidConfigurationError(
+                "CARAXES_VAD_THRESHOLD must be strictly between 0 and 1."
+            )
+        if (
+            not math.isfinite(self.vad_silence_seconds)
+            or self.vad_silence_seconds <= 0
+        ):
+            raise InvalidConfigurationError(
+                "CARAXES_VAD_SILENCE_SECONDS must be positive."
             )
 
     def __repr__(self) -> str:
@@ -290,5 +334,18 @@ class Settings:
             tts_backend=tts_backend,
             max_recording_seconds=_positive_integer(
                 values, "CARAXES_MAX_RECORDING_SECONDS", 30
+            ),
+            wake_word_enabled=_boolean_flag(
+                values, "CARAXES_WAKE_WORD_ENABLED", False
+            ),
+            wake_word_phrase=values.get(
+                "CARAXES_WAKE_WORD_PHRASE", "Hey CARAXES"
+            ).strip(),
+            wake_word_buffer_seconds=_positive_number(
+                values, "CARAXES_WAKE_WORD_BUFFER_SECONDS", 2.5
+            ),
+            vad_threshold=_positive_number(values, "CARAXES_VAD_THRESHOLD", 0.5),
+            vad_silence_seconds=_positive_number(
+                values, "CARAXES_VAD_SILENCE_SECONDS", 1.2
             ),
         )

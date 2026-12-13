@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from threading import Lock
 
@@ -10,6 +11,8 @@ from faster_whisper import WhisperModel
 
 from caraxes.config import Settings
 from caraxes.speech.errors import SpeechModelUnavailableError, TranscriptionError
+
+logger = logging.getLogger(__name__)
 
 
 class FasterWhisperTranscriber:
@@ -21,25 +24,50 @@ class FasterWhisperTranscriber:
         self._load_lock = Lock()
 
     def transcribe(self, audio: np.ndarray) -> str:
+        text = self._transcribe_audio(audio, vad_filter=True, initial_prompt=None)
+        if not text:
+            raise TranscriptionError("No speech was recognized. Try speaking more clearly.")
+        return text
+
+    def transcribe_phrase(
+        self,
+        audio: np.ndarray,
+        *,
+        initial_prompt: str | None = None,
+    ) -> str:
+        """Transcribe a short in-memory snippet; returns '' if no speech is decoded."""
+        return self._transcribe_audio(
+            audio,
+            vad_filter=False,
+            initial_prompt=initial_prompt,
+        )
+
+    def _transcribe_audio(
+        self,
+        audio: np.ndarray,
+        *,
+        vad_filter: bool,
+        initial_prompt: str | None,
+    ) -> str:
         if not isinstance(audio, np.ndarray) or audio.size == 0:
             raise TranscriptionError("No audio was available to transcribe.")
 
         model = self._get_model()
+        kwargs: dict[str, object] = {
+            "beam_size": 1,
+            "vad_filter": vad_filter,
+            "without_timestamps": True,
+        }
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
         try:
-            segments, _ = model.transcribe(
-                audio,
-                beam_size=1,
-                vad_filter=True,
-                without_timestamps=True,
-            )
-            text = " ".join(segment.text.strip() for segment in segments).strip()
+            segments, _ = model.transcribe(audio, **kwargs)
+            return " ".join(segment.text.strip() for segment in segments).strip()
         except (RuntimeError, ValueError, OSError) as exc:
+            logger.exception("Local Whisper transcription failed (%s).", type(exc).__name__)
             raise TranscriptionError(
                 "Local speech recognition failed. Check the installed model and try again."
             ) from exc
-        if not text:
-            raise TranscriptionError("No speech was recognized. Try speaking more clearly.")
-        return text
 
     def _get_model(self) -> WhisperModel:
         with self._load_lock:

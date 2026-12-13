@@ -125,6 +125,11 @@ QPushButton#secondaryButton:hover, QPushButton#utilityButton:hover {
     border-color: #36708a;
     color: #d7f4ff;
 }
+QPushButton#utilityButton:checked {
+    background: #102434;
+    border-color: #27b5dc;
+    color: #72ddff;
+}
 QPushButton#utilityButton:disabled {
     color: #718094;
     border-color: #202c3b;

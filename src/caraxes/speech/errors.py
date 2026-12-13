@@ -19,3 +19,7 @@ class TranscriptionError(SpeechError):
 
 class SpeechSynthesisError(SpeechError):
     """Local speech synthesis or playback failed."""
+
+
+class WakeWordError(SpeechError):
+    """Local wake-word detection failed."""
