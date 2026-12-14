@@ -146,9 +146,13 @@ def test_main_window_initializes_dashboard_and_navigation(qtbot):
     assert window.mic_button.isEnabled()
     assert window.mute_button.isEnabled()
     assert not window.stop_speaking_button.isEnabled()
+    assert window.interaction_dock.isVisible()
+    assert window.voice_waveform.isVisible()
+    assert window.start_chat_button.isVisible()
 
     window.nav_buttons["chat"].click()
     assert window.pages.currentWidget() is window.chat_page
+    assert window.interaction_dock.isVisible()
     window.nav_buttons["memory"].click()
     assert window.pages.currentWidget() is window.memory_page
     window.nav_buttons["automation"].click()

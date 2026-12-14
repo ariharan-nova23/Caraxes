@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPropertyAnimation, Qt, QTimer
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -24,7 +25,7 @@ from caraxes.ai.conversation import ConversationManager
 from caraxes.ai.messages import AIResponse
 from caraxes.ai.providers import AIProvider
 from caraxes.config import RoutingPreference, Settings
-from caraxes.desktop.ai_core import AICoreWidget
+from caraxes.desktop.ai_core import AICoreWidget, VoiceWaveformWidget
 from caraxes.desktop.theme import DARK_THEME
 from caraxes.desktop.worker import AIWorker
 from caraxes.speech.microphone import SoundDeviceMicrophone
@@ -102,6 +103,7 @@ class MainWindow(QMainWindow):
         self._wake_word_available = self._voice_worker.wake_word_available
         self._thinking_message: QFrame | None = None
         self._status_labels: dict[str, QLabel] = {}
+        self._page_animation: QPropertyAnimation | None = None
         self._state_reset_timer = QTimer(self)
         self._state_reset_timer.setSingleShot(True)
         self._state_reset_timer.timeout.connect(
@@ -184,6 +186,7 @@ class MainWindow(QMainWindow):
         ):
             self.pages.addWidget(page)
         content_layout.addWidget(self.pages, 1)
+        content_layout.addWidget(self._build_interaction_dock())
         shell_layout.addWidget(content, 1)
         self._show_page("home")
 
@@ -253,52 +256,55 @@ class MainWindow(QMainWindow):
 
     def _build_home_page(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("homePage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 25, 0, 0)
-        layout.setSpacing(20)
+        layout.setContentsMargins(0, 14, 0, 13)
+        layout.setSpacing(13)
 
-        eyebrow = QLabel("CARAXES  /  PERSONAL AI")
+        heading = QHBoxLayout()
+        eyebrow = QLabel("CARAXES  /  CINEMATIC COMMAND CENTRE")
         eyebrow.setObjectName("eyebrow")
-        layout.addWidget(eyebrow)
+        heading.addWidget(eyebrow)
+        heading.addStretch(1)
+        self.home_connection_status = QLabel("SYSTEM LINK  ·  CONNECTING")
+        self.home_connection_status.setObjectName("connectionPill")
+        heading.addWidget(self.home_connection_status)
+        layout.addLayout(heading)
 
-        hero = QFrame()
-        hero.setObjectName("heroCard")
-        hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(30, 18, 30, 20)
-        hero_layout.setSpacing(24)
+        stage = QFrame()
+        stage.setObjectName("homeStage")
+        stage_layout = QHBoxLayout(stage)
+        stage_layout.setContentsMargins(17, 15, 17, 15)
+        stage_layout.setSpacing(17)
+        core_column = QVBoxLayout()
+        core_column.setContentsMargins(0, 0, 0, 0)
+        core_column.setSpacing(2)
+        self.core_caption = QLabel("HOLOGRAPHIC CORE  /  READY")
+        self.core_caption.setObjectName("coreCaption")
+        self.core_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        core_column.addWidget(self.core_caption)
         self.ai_core = AICoreWidget()
-        hero_layout.addWidget(self.ai_core, 0, Qt.AlignmentFlag.AlignCenter)
-
-        intro = QVBoxLayout()
-        intro.setSpacing(12)
-        status = QLabel("●  <span style='color:#63dba6'>READY WHEN YOU ARE</span>")
-        status.setTextFormat(Qt.TextFormat.RichText)
-        status.setObjectName("eyebrow")
-        intro.addWidget(status)
-        title = QLabel("Intelligence,\nin balance.")
-        title.setObjectName("heroTitle")
-        intro.addWidget(title)
-        subtitle = QLabel(
-            "A thoughtful assistant with local and cloud intelligence, "
-            "routed with privacy in mind."
-        )
-        subtitle.setObjectName("bodyText")
-        subtitle.setWordWrap(True)
-        intro.addWidget(subtitle)
+        core_column.addWidget(self.ai_core, 1)
         self.assistant_status = QLabel("IDLE  ·  READY TO ASSIST")
         self.assistant_status.setObjectName("brandCaption")
-        intro.addWidget(self.assistant_status)
-        self.start_chat_button = QPushButton("Start a conversation   →")
+        self.assistant_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        core_column.addWidget(self.assistant_status)
+        self.start_chat_button = QPushButton("Open conversation  →")
         self.start_chat_button.setObjectName("primaryButton")
         self.start_chat_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.start_chat_button.clicked.connect(lambda: self._show_page("chat"))
-        intro.addWidget(self.start_chat_button, 0, Qt.AlignmentFlag.AlignLeft)
-        intro.addStretch(1)
-        hero_layout.addLayout(intro, 1)
-        layout.addWidget(hero, 1)
+        core_column.addWidget(self.start_chat_button, 0, Qt.AlignmentFlag.AlignCenter)
+        stage_layout.addLayout(core_column, 1)
 
+        self.system_panel = QFrame()
+        self.system_panel.setObjectName("systemPanel")
+        self.system_panel.setMinimumWidth(245)
+        self.system_panel.setMaximumWidth(330)
+        panel_layout = QVBoxLayout(self.system_panel)
+        panel_layout.setContentsMargins(17, 16, 17, 14)
+        panel_layout.setSpacing(10)
         section_header = QHBoxLayout()
-        section_title = QLabel("SYSTEM OVERVIEW")
+        section_title = QLabel("SYSTEM STATUS")
         section_title.setObjectName("eyebrow")
         section_header.addWidget(section_title)
         section_header.addStretch(1)
@@ -306,54 +312,62 @@ class MainWindow(QMainWindow):
         self.refresh_button.setObjectName("utilityButton")
         self.refresh_button.clicked.connect(self._worker.refresh_status)
         section_header.addWidget(self.refresh_button)
-        layout.addLayout(section_header)
-
-        cards = QHBoxLayout()
-        cards.setSpacing(13)
-        self._add_status_card(cards, "ollama", "LOCAL ENGINE", "Checking…", "Ollama")
-        self._add_status_card(cards, "openai", "CLOUD ENGINE", "Checking…", "OpenAI")
-        self._add_status_card(
-            cards,
+        panel_layout.addLayout(section_header)
+        self._add_system_status_row(
+            panel_layout, "ollama", "LOCAL AI", "Checking…", self.settings.ollama_model
+        )
+        self._add_system_status_row(
+            panel_layout, "openai", "CLOUD AI", "Checking…", self.settings.openai_model
+        )
+        self._add_system_status_row(
+            panel_layout,
             "routing",
             "ROUTING MODE",
             self.settings.routing_preference.value.upper(),
-            "Privacy-aware selection",
+            "Configured preference",
         )
-        self._add_status_card(
-            cards, "active", "ACTIVE PROVIDER", "READY", "Selected per request"
+        self._add_system_status_row(
+            panel_layout, "active", "ACTIVE PROVIDER", "Checking…", "Per request"
         )
-        layout.addLayout(cards)
+        self._add_system_status_row(
+            panel_layout, "voice", "VOICE", "Disabled", "Local audio"
+        )
+        panel_layout.addStretch(1)
+        stage_layout.addWidget(self.system_panel, 0)
+        layout.addWidget(stage, 1)
         return page
 
-    def _add_status_card(
+    def _add_system_status_row(
         self,
-        layout: QHBoxLayout,
+        layout: QVBoxLayout,
         key: str,
         heading: str,
         value: str,
         detail: str,
     ) -> None:
-        card = QFrame()
-        card.setObjectName("statusCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(17, 15, 14, 14)
-        card_layout.setSpacing(8)
+        row = QFrame()
+        row.setObjectName("systemStatusRow")
+        row_layout = QVBoxLayout(row)
+        row_layout.setContentsMargins(0, 5, 0, 5)
+        row_layout.setSpacing(2)
         title = QLabel(heading)
         title.setObjectName("cardTitle")
-        card_layout.addWidget(title)
+        row_layout.addWidget(title)
         status = QLabel(value)
-        status.setObjectName("cardValue")
+        status.setObjectName("systemValue")
         status.setWordWrap(True)
         self._status_labels[key] = status
-        card_layout.addWidget(status)
+        row_layout.addWidget(status)
         description = QLabel(detail)
-        description.setObjectName("cardDetail")
+        description.setObjectName("systemDetail")
         description.setWordWrap(True)
-        card_layout.addWidget(description)
-        layout.addWidget(card, 1)
+        description.setObjectName(f"{key}SystemDetail")
+        row_layout.addWidget(description)
+        layout.addWidget(row)
 
     def _build_chat_page(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("chatPage")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 19, 0, 0)
         layout.setSpacing(13)
@@ -389,64 +403,6 @@ class MainWindow(QMainWindow):
         self.message_scroll = scroll
         layout.addWidget(scroll, 1)
 
-        voice_toolbar = QHBoxLayout()
-        voice_toolbar.setSpacing(9)
-        self.voice_status_label = QLabel("VOICE IDLE  ·  LOCAL PROCESSING")
-        self.voice_status_label.setObjectName("mutedText")
-        self.voice_status_label.setAccessibleName("Voice interaction status")
-        voice_toolbar.addWidget(self.voice_status_label, 1)
-
-        self.mute_button = QPushButton("◖  Mute")
-        self.mute_button.setObjectName("utilityButton")
-        self.mute_button.setCheckable(True)
-        self.mute_button.setToolTip("Mute or enable offline speech playback.")
-        self.mute_button.clicked.connect(self._toggle_mute)
-        voice_toolbar.addWidget(self.mute_button)
-
-        self.stop_speaking_button = QPushButton("■  Stop speaking")
-        self.stop_speaking_button.setObjectName("utilityButton")
-        self.stop_speaking_button.setEnabled(False)
-        self.stop_speaking_button.setToolTip("Stop current speech playback.")
-        self.stop_speaking_button.clicked.connect(self._voice_worker.stop_speaking)
-        voice_toolbar.addWidget(self.stop_speaking_button)
-        layout.addLayout(voice_toolbar)
-
-        self.voice_notice = QLabel(
-            "Voice processing and voice chat stay on this computer. "
-            "Model downloads are manual; recordings are not saved."
-        )
-        self.voice_notice.setObjectName("mutedText")
-        self.voice_notice.setWordWrap(True)
-        layout.addWidget(self.voice_notice)
-
-        composer = QHBoxLayout()
-        composer.setSpacing(8)
-        self.chat_input = QLineEdit()
-        self.chat_input.setObjectName("chatInput")
-        self.chat_input.setPlaceholderText("Ask Caraxes anything…")
-        self.chat_input.setAccessibleName("Message Caraxes")
-        self.chat_input.setEnabled(False)
-        self.chat_input.returnPressed.connect(self._send_message)
-        composer.addWidget(self.chat_input, 1)
-
-        self.mic_button = QPushButton("●  Start listening")
-        self.mic_button.setObjectName("utilityButton")
-        self.mic_button.setEnabled(False)
-        self.mic_button.setToolTip(
-            "Start local microphone capture. Click again to stop and transcribe."
-        )
-        self.mic_button.setAccessibleName("Start microphone listening")
-        self.mic_button.clicked.connect(self._toggle_listening)
-        composer.addWidget(self.mic_button)
-
-        self.send_button = QPushButton("Send  ↑")
-        self.send_button.setObjectName("primaryButton")
-        self.send_button.setEnabled(False)
-        self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.send_button.clicked.connect(self._send_message)
-        composer.addWidget(self.send_button)
-        layout.addLayout(composer)
-
         notice = QLabel(
             "AI responses can be inaccurate. Caraxes does not execute commands or change files."
         )
@@ -455,8 +411,76 @@ class MainWindow(QMainWindow):
         layout.addWidget(notice)
         return page
 
+    def _build_interaction_dock(self) -> QFrame:
+        dock = QFrame()
+        dock.setObjectName("interactionDock")
+        self.interaction_dock = dock
+        layout = QVBoxLayout(dock)
+        layout.setContentsMargins(13, 9, 13, 10)
+        layout.setSpacing(7)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(12)
+        self.voice_status_label = QLabel("VOICE DISABLED  ·  LOCAL AUDIO")
+        self.voice_status_label.setObjectName("mutedText")
+        self.voice_status_label.setAccessibleName("Voice interaction status")
+        status_row.addWidget(self.voice_status_label, 0)
+        self.voice_waveform = VoiceWaveformWidget()
+        status_row.addWidget(self.voice_waveform, 1)
+        self.mute_button = QPushButton("◖  Mute")
+        self.mute_button.setObjectName("utilityButton")
+        self.mute_button.setCheckable(True)
+        self.mute_button.setToolTip("Mute or enable offline speech playback.")
+        self.mute_button.clicked.connect(self._toggle_mute)
+        status_row.addWidget(self.mute_button)
+        self.stop_speaking_button = QPushButton("■  Stop speaking")
+        self.stop_speaking_button.setObjectName("utilityButton")
+        self.stop_speaking_button.setEnabled(False)
+        self.stop_speaking_button.setToolTip("Stop current speech playback.")
+        self.stop_speaking_button.clicked.connect(self._voice_worker.stop_speaking)
+        status_row.addWidget(self.stop_speaking_button)
+        layout.addLayout(status_row)
+
+        self.voice_notice = QLabel(
+            "Voice processing stays on this computer. Recordings are not saved."
+        )
+        self.voice_notice.setObjectName("mutedText")
+        self.voice_notice.setWordWrap(True)
+        layout.addWidget(self.voice_notice)
+
+        composer = QHBoxLayout()
+        composer.setSpacing(9)
+        self.mic_button = QPushButton("●")
+        self.mic_button.setObjectName("micButton")
+        self.mic_button.setEnabled(False)
+        self.mic_button.setToolTip(
+            "Start local microphone capture. Click again to stop and transcribe."
+        )
+        self.mic_button.setAccessibleName("Start microphone listening")
+        self.mic_button.clicked.connect(self._toggle_listening)
+        composer.addWidget(self.mic_button)
+
+        self.chat_input = QLineEdit()
+        self.chat_input.setObjectName("chatInput")
+        self.chat_input.setPlaceholderText("Ask Caraxes anything…")
+        self.chat_input.setAccessibleName("Message Caraxes")
+        self.chat_input.setEnabled(False)
+        self.chat_input.returnPressed.connect(self._send_message)
+        composer.addWidget(self.chat_input, 1)
+
+        self.send_button = QPushButton("Send  ↵")
+        self.send_button.setObjectName("primaryButton")
+        self.send_button.setEnabled(False)
+        self.send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_button.setAccessibleName("Send message")
+        self.send_button.clicked.connect(self._send_message)
+        composer.addWidget(self.send_button)
+        layout.addLayout(composer)
+        return dock
+
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("settingsPage")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 25, 0, 0)
         layout.setSpacing(17)
@@ -577,6 +601,7 @@ class MainWindow(QMainWindow):
 
     def _build_placeholder_page(self, label: str, title: str, detail: str) -> QWidget:
         page = QWidget()
+        page.setObjectName(f"{label.lower()}Page")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 26, 0, 0)
         eyebrow = QLabel(label)
@@ -610,10 +635,29 @@ class MainWindow(QMainWindow):
             "settings": (self.settings_page, "Settings"),
         }
         page, title = pages[page_id]
+        previous_page = self.pages.currentWidget()
         self.pages.setCurrentWidget(page)
         self.page_title.setText(title)
         for key, button in self.nav_buttons.items():
             button.setChecked(key == page_id)
+        if previous_page is not page:
+            if self._page_animation is not None:
+                self._page_animation.stop()
+                old_page = self._page_animation.targetObject()
+                if isinstance(old_page, QGraphicsOpacityEffect):
+                    old_widget = old_page.parent()
+                    if isinstance(old_widget, QWidget):
+                        old_widget.setGraphicsEffect(None)
+            effect = QGraphicsOpacityEffect(page)
+            page.setGraphicsEffect(effect)
+            effect.setOpacity(0.82)
+            animation = QPropertyAnimation(effect, b"opacity", self)
+            animation.setDuration(150)
+            animation.setStartValue(0.82)
+            animation.setEndValue(1.0)
+            animation.finished.connect(lambda: page.setGraphicsEffect(None))
+            self._page_animation = animation
+            animation.start()
 
     def _send_message(
         self,
@@ -687,6 +731,7 @@ class MainWindow(QMainWindow):
     def _set_assistant_state(self, state: str) -> None:
         self.assistant_status.setText(f"{state}  ·  {'WORKING' if state == 'THINKING' else 'READY'}")
         self.ai_core.set_state(state.lower())
+        self.core_caption.setText(f"HOLOGRAPHIC CORE  /  {state}")
 
     def _append_message(
         self,
@@ -789,6 +834,7 @@ class MainWindow(QMainWindow):
         else:
             label = "Disabled"
         self.wake_word_status.setText(label)
+        self._status_labels["voice"].setText(label)
 
     def _toggle_listening(self) -> None:
         self.voice_notice.clear()
@@ -831,6 +877,9 @@ class MainWindow(QMainWindow):
             f"{labels.get(state, 'VOICE ' + state.upper())}  ·  "
             f"{'MUTED' if self._muted else 'LOCAL AUDIO'}"
         )
+        self.voice_waveform.set_state(state)
+        self.ai_core.set_state(state)
+        self.core_caption.setText(f"HOLOGRAPHIC CORE  /  {state.upper()}")
         self.wake_word_toggle.setText(
             "Wake word: ON" if self._voice_worker.wake_word_enabled else "Wake word: OFF"
         )
@@ -875,7 +924,7 @@ class MainWindow(QMainWindow):
     def _on_voice_error(self, message: str) -> None:
         self._voice_error_active = True
         self.voice_notice.setText(message)
-        self.voice_notice.setStyleSheet("color: #ff8296;")
+        self.voice_notice.setStyleSheet("color: #FFC857;")
         self._on_voice_state("error")
         self._voice_notice_reset_timer.start(5000)
 
@@ -907,6 +956,11 @@ class MainWindow(QMainWindow):
             f"●  {available_count} OF 2 PROVIDERS READY"
             if available_count
             else "○  NO PROVIDERS AVAILABLE"
+        )
+        self.home_connection_status.setText(
+            f"SYSTEM LINK  ·  {available_count} / 2 READY"
+            if available_count
+            else "SYSTEM LINK  ·  NO PROVIDERS"
         )
 
     def closeEvent(self, event) -> None:
